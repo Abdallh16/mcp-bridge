@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: Unit and contract tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20.19.0', '22.12.0', '24.x']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Syntax checks
+        run: npm run check:syntax
+      - name: Full test suite with JUnit evidence
+        run: |
+          mkdir -p ci-evidence
+          node --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=ci-evidence/junit-node-${{ matrix.node }}.xml
+      - name: Upload test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-evidence-node-${{ matrix.node }}-${{ github.run_attempt }}
+          path: ci-evidence/junit-node-${{ matrix.node }}.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  audit:
+    name: npm audit and license gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.12.0'
+          package-manager-cache: false
+      - name: Full npm audit report from the official registry
+        run: |
+          mkdir -p ci-evidence
+          set +e
+          npm audit --json > ci-evidence/npm-audit.json
+          audit_status=$?
+          set -e
+          echo "npm audit exit status: ${audit_status}"
+          node -e "const r=require('./ci-evidence/npm-audit.json'); console.log(JSON.stringify(r.metadata?.vulnerabilities || {}, null, 2));"
+      - name: Production dependency audit gate
+        run: npm audit --omit=dev --audit-level=high
+      - name: License inventory gate
+        run: node scripts/ci/check-licenses.js | tee ci-evidence/licenses.json
+      - name: Upload audit evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-evidence-${{ github.run_attempt }}
+          path: ci-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  integration:
+    name: Docker, PostgreSQL, Redis and failure drills
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.12.0'
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Docker image without publishing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: mcp-bridge:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Pull pinned-major integration service images
+        run: |
+          docker pull postgres:16-bookworm
+          docker pull redis:7-bookworm
+          docker image inspect postgres:16-bookworm redis:7-bookworm \
+            --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}'
+      - name: Run real-service integration and outage verification
+        env:
+          MCP_BRIDGE_CI_IMAGE: mcp-bridge:ci
+          MCP_BRIDGE_CI_POSTGRES_IMAGE: postgres:16-bookworm
+          MCP_BRIDGE_CI_REDIS_IMAGE: redis:7-bookworm
+          MCP_BRIDGE_CI_EVIDENCE_DIR: ci-evidence
+        run: node scripts/ci/verify-integration.js
+      - name: Upload integration evidence without database dump
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/integration-evidence.json
+            ci-evidence/gateway.log
+          if-no-files-found: warn
+          retention-days: 14
