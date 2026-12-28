@@ -18,7 +18,7 @@ async function main() {
   const { server } = createGateway({ ...config, foundation });
 
   server.listen(config.port, config.host, () => {
-    const auth = (config.token || config.users.length) ? 'Bearer auth enabled' : 'WARNING: unauthenticated local mode';
+    const auth = foundation.mode === 'product' ? 'database API tokens enabled' : (config.token || config.users.length) ? 'Bearer token enabled' : 'WARNING: unauthenticated local mode';
     console.log(`mcp-bridge listening on http://${config.host}:${config.port} (${foundation.mode} mode, ${auth})`);
   });
 

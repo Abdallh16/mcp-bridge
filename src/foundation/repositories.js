@@ -94,14 +94,14 @@ function auditHash(event) {
 class AuditService {
   constructor(database, { signingKey = null } = {}) { this.database = database; this.signingKey = signingKey; }
   async append({ tenantId = null, actorType = 'system', actorId = null, eventType, resourceType = null,
-    resourceId = null, outcome = 'ok', details = {}, createdAt = new Date() }) {
+    resourceId = null, outcome = 'ok', details = {}, createdAt = new Date() }, existingTx = null) {
     if (!eventType) throw new Error('eventType is required.');
     const event = {
       id: crypto.randomUUID(), tenant_id: tenantId, actor_type: actorType, actor_id: actorId,
       event_type: eventType, resource_type: resourceType, resource_id: resourceId, outcome,
       details: redactValue(details), created_at: createdAt,
     };
-    return this.database.transaction(async (tx) => {
+    const run = async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock($1)', [918273646]);
       const { rows } = await tx.query('SELECT event_hash FROM audit_events ORDER BY sequence DESC LIMIT 1');
       event.previous_hash = rows[0]?.event_hash || ZERO_HASH;
@@ -116,7 +116,8 @@ class AuditService {
         event.resource_id, event.outcome, JSON.stringify(event.details), event.previous_hash, event.event_hash,
         event.created_at]);
       return inserted.rows[0];
-    });
+    };
+    return existingTx ? run(existingTx) : this.database.transaction(run);
   }
   async verify({ limit = 10000 } = {}) {
     const bounded = Math.max(1, Math.min(Number(limit) || 10000, 100000));

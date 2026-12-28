@@ -11,14 +11,18 @@
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && for f in src/foundation/*.js; do node --check \"$f\" || exit 1; done && node --test",
-    "migrate": "node scripts/migrate.js"
+    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && for f in src/foundation/*.js src/identity/*.js; do node --check \"$f\" || exit 1; done && node --test",
+    "migrate": "node scripts/migrate.js",
+    "admin": "node scripts/admin.js"
   },
-  "version": "2.1.0-foundation.1",
+  "version": "2.2.0-identity.1",
   "dependencies": {
     "pg": "8.23.1"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.6.4"
+  },
+  "bin": {
+    "mcp-bridge-admin": "scripts/admin.js"
   }
 }
