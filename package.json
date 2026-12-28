@@ -11,7 +11,14 @@
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --test"
+    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && for f in src/foundation/*.js; do node --check \"$f\" || exit 1; done && node --test",
+    "migrate": "node scripts/migrate.js"
   },
-  "version": "2.0.0"
+  "version": "2.1.0-foundation.1",
+  "dependencies": {
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.4"
+  }
 }

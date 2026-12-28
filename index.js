@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { configFromEnv, createGateway } = require('./src/server');
+const { createFoundation } = require('./src/foundation');
 // Minimal .env.local loader for the one-command setup; real environment wins.
 try {
   for (const line of fs.readFileSync(path.join(__dirname, '.env.local'), 'utf8').split(/\r?\n/)) {
@@ -11,29 +12,36 @@ try {
   }
 } catch { /* optional */ }
 
-function main() {
+async function main() {
   const config = configFromEnv();
-  const { server } = createGateway(config);
+  const foundation = await createFoundation(config.foundation);
+  const { server } = createGateway({ ...config, foundation });
 
   server.listen(config.port, config.host, () => {
     const auth = (config.token || config.users.length) ? 'Bearer auth enabled' : 'WARNING: unauthenticated local mode';
-    console.log(`mcp-bridge listening on http://${config.host}:${config.port} (${auth})`);
+    console.log(`mcp-bridge listening on http://${config.host}:${config.port} (${foundation.mode} mode, ${auth})`);
   });
 
+  let closing = false;
   const shutdown = (signal) => {
+    if (closing) return;
+    closing = true;
     console.log(`Received ${signal}; shutting down.`);
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(1), 10_000).unref();
+    const force = setTimeout(() => process.exit(1), 10_000);
+    force.unref();
+    server.close(async () => {
+      try { await foundation.close(); process.exit(0); }
+      catch { process.exit(1); }
+    });
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 if (require.main === module) {
-  try {
-    main();
-  } catch (error) {
+  main().catch((error) => {
     console.error(error.message);
     process.exit(1);
-  }
+  });
 }
+module.exports = { main };

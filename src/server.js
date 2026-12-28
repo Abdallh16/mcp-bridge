@@ -8,8 +8,9 @@ const https = require('node:https');
 const net = require('node:net');
 const tls = require('node:tls');
 const { PassThrough } = require('node:stream');
+const { foundationConfigFromEnv } = require('./foundation');
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0-foundation.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -177,6 +178,7 @@ function configFromEnv(env = process.env) {
     cleanupIntervalMs: parsePositiveInt(env.MCP_BRIDGE_CLEANUP_INTERVAL_MS, 60_000, 3_600_000),
     protocolVersion,
     httpsProxy: env.MCP_BRIDGE_HTTPS_PROXY || '',
+    foundation: foundationConfigFromEnv(env),
   };
 }
 
@@ -579,7 +581,7 @@ function createGateway(userConfig = {}) {
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
     users: [], servers: [], policy: normalizePolicy({}, 'policy'),
     catalogTtlMs: 300000, maxCatalogItems: 2000, maxSearchResults: 20,
-    auditEnabled: true, auditFile: '', auditLog: null,
+    auditEnabled: true, auditFile: '', auditLog: null, foundation: null,
     dnsLookup: dns.lookup,
     httpsProxy: '',
     transportImpl: null,
@@ -1315,7 +1317,15 @@ function createGateway(userConfig = {}) {
       if (typeof config.auditLog === 'function') config.auditLog(safe);
       else if (config.auditFile) fs.appendFileSync(config.auditFile, JSON.stringify(safe) + '\n', { mode: 0o600 });
       else if (config.auditEnabled && config.auditStdout) console.log(JSON.stringify(safe));
-    } catch { /* auditing must never break or leak into the request path */ }
+    } catch { /* local audit sink must never break or leak into the request path */ }
+    if (config.foundation?.audit) {
+      config.foundation.audit.append({
+        actorType: 'principal', actorId: safe.principal, eventType: safe.event,
+        resourceType: safe.server ? 'mcp_server' : null, resourceId: safe.server,
+        outcome: safe.outcome === 'error' ? 'error' : 'ok',
+        details: { tool: safe.tool, duration_ms: safe.duration_ms, response_bytes: safe.response_bytes, error_type: safe.error_type },
+      }).catch(() => config.foundation.logger?.error('durable_audit_failed', { event_type: safe.event }));
+    }
   }
   function globMatch(pattern, value) {
     const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
@@ -1863,16 +1873,23 @@ function createGateway(userConfig = {}) {
     } catch {
       return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Use POST /mcp or GET /health.', 404));
     }
-    if (req.method === 'GET' && url.pathname === '/health') {
+    if (req.method === 'GET' && ['/health', '/health/live', '/health/ready'].includes(url.pathname)) {
       try {
         checkRateLimit(`health|${clientKey(req)}`, Math.max(config.rateLimitMax, 600));
       } catch (error) {
         return sendRpcError(res, null, error);
       }
+      if (url.pathname === '/health/ready' && config.foundation) {
+        const readiness = await config.foundation.readiness();
+        return sendJson(res, readiness.ok ? 200 : 503, {
+          ok: readiness.ok, service: 'mcp-bridge', version: VERSION, ...readiness,
+        });
+      }
       return sendJson(res, 200, {
         ok: true,
         service: 'mcp-bridge',
         version: VERSION,
+        mode: config.foundation?.mode || 'legacy',
         auth_required: Boolean(config.token || config.users.length),
       });
     }
