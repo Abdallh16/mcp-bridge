@@ -16,8 +16,11 @@ const approvalHttp = require('./approvals/http');
 const { normalizeOAuthConfig, GATEWAY_SCOPES } = require('./oauth/config');
 const { ExternalOidcVerifier } = require('./oauth/external');
 const { EmbeddedAuthorizationServer, PAGE_HEADERS: OAUTH_PAGE_HEADERS, escapeHtml, parseCookies } = require('./oauth/embedded');
+const { isBlockedIp, isPrivateIp, normalizeHostname, normalizeEgressProfile,
+  egressFromEnv, assertEgressAllowed, connectAuthority } = require('./tenancy/egress');
+const { TenancyService, QuotaError, normalizeQuotas, quotasFromEnv } = require('./tenancy/service');
 
-const VERSION = '2.4.0-oauth.1';
+const VERSION = '2.5.0-tenancy.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -121,6 +124,10 @@ function normalizeServers(raw, env={}) {
       credentialMode: srv.credentialMode||srv.credential_mode,
       timeoutMs:srv.timeoutMs?parsePositiveInt(srv.timeoutMs,30000,300000):undefined,
       maxConcurrent:srv.maxConcurrent?parsePositiveInt(srv.maxConcurrent,5,1000):undefined,
+      // Per-server egress profile override (public-https port allowlist or
+      // allowlisted exact origins); absent = tenant/global profile.
+      egress: srv.egress ? normalizeEgressProfile(srv.egress, `servers[${i}].egress`,
+        { allowPrivate: Boolean(srv.allowPrivateEndpoints) }) : undefined,
       policy:normalizePolicy(srv.policy||{},`servers[${i}].policy`)};
   });
 }
@@ -160,6 +167,19 @@ function configFromEnv(env = process.env) {
   const fileConfig = loadFileConfig(env);
   const users = normalizeUsers(parseJsonConfig(env.MCP_BRIDGE_USERS_JSON,'MCP_BRIDGE_USERS_JSON') ?? fileConfig.users);
   const servers = normalizeServers(fileConfig.servers, env);
+  const allowPrivateEndpoints = parseBoolean(env.MCP_BRIDGE_ALLOW_PRIVATE_ENDPOINTS, false);
+  if (production && productMode && allowPrivateEndpoints) {
+    throw new Error('MCP_BRIDGE_ALLOW_PRIVATE_ENDPOINTS must not be enabled in production product mode; use an allowlisted egress profile or a separate private connector.');
+  }
+  const proxyEgressPolicyVerified = parseBoolean(env.MCP_BRIDGE_PROXY_EGRESS_POLICY_VERIFIED, false);
+  if (production && productMode && env.MCP_BRIDGE_HTTPS_PROXY && !proxyEgressPolicyVerified) {
+    throw new Error('Verify the egress proxy blocks private/metadata destinations and non-allowlisted ports (node scripts/admin.js egress verify-proxy), then set MCP_BRIDGE_PROXY_EGRESS_POLICY_VERIFIED=true.');
+  }
+  const quotas = quotasFromEnv(env, fileConfig);
+  const egress = egressFromEnv(env, fileConfig);
+  foundation.quotas = quotas;
+  foundation.egress = egress;
+  foundation.allowPrivateEndpoints = allowPrivateEndpoints;
   if (production && !productMode && !token && users.length===0 && !allowUnauthenticated) throw new Error('MCP_BRIDGE_TOKEN or configured users are required in production.');
   return {
     users, servers,
@@ -174,7 +194,10 @@ function configFromEnv(env = process.env) {
     token,
     production,
     allowUnauthenticated,
-    allowPrivateEndpoints: parseBoolean(env.MCP_BRIDGE_ALLOW_PRIVATE_ENDPOINTS, false),
+    allowPrivateEndpoints,
+    quotas,
+    egress,
+    proxyEgressPolicyVerified,
     maxBodyBytes: parsePositiveInt(env.MCP_BRIDGE_MAX_BODY_BYTES, 256 * 1024, 10 * 1024 * 1024),
     maxResponseBytes: parsePositiveInt(env.MCP_BRIDGE_MAX_RESPONSE_BYTES, 2 * 1024 * 1024, 50 * 1024 * 1024),
     requestTimeoutMs: parsePositiveInt(env.MCP_BRIDGE_TIMEOUT_MS, 30_000, 300_000),
@@ -201,106 +224,8 @@ function configFromEnv(env = process.env) {
 }
 
 // ---------------------------------------------------------------------------
-// IP classification
-// ---------------------------------------------------------------------------
-
-function ipv4ToInt(address) {
-  return address.split('.').reduce((value, octet) => ((value << 8) | Number(octet)) >>> 0, 0);
-}
-
-function ipv4InCidr(value, base, prefix) {
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  return (value & mask) === (ipv4ToInt(base) & mask);
-}
-
-// Every IPv4 range that is not ordinary global unicast for this gateway:
-// "this host", RFC1918, CGNAT, loopback, link-local, IETF protocol
-// assignments, documentation, benchmarking, multicast and reserved space.
-const BLOCKED_IPV4_CIDRS = [
-  ['0.0.0.0', 8],
-  ['10.0.0.0', 8],
-  ['100.64.0.0', 10],
-  ['127.0.0.0', 8],
-  ['169.254.0.0', 16],
-  ['172.16.0.0', 12],
-  ['192.0.0.0', 24],
-  ['192.0.2.0', 24],
-  ['192.88.99.0', 24],
-  ['192.168.0.0', 16],
-  ['198.18.0.0', 15],
-  ['198.51.100.0', 24],
-  ['203.0.113.0', 24],
-  ['224.0.0.0', 4],
-  ['240.0.0.0', 4],
-];
-
-function isBlockedIpv4(address) {
-  const value = ipv4ToInt(address);
-  return BLOCKED_IPV4_CIDRS.some(([base, prefix]) => ipv4InCidr(value, base, prefix));
-}
-
-function ipv6ToBigInt(address) {
-  let value = address.toLowerCase().split('%')[0];
-  // Expand an embedded dotted-quad tail, e.g. ::ffff:192.0.2.1.
-  const lastColon = value.lastIndexOf(':');
-  const tail = value.slice(lastColon + 1);
-  if (net.isIPv4(tail)) {
-    const v4 = ipv4ToInt(tail);
-    value = `${value.slice(0, lastColon + 1)}${(v4 >>> 16).toString(16)}:${(v4 & 0xffff).toString(16)}`;
-  }
-  const [leftRaw, rightRaw] = value.split('::');
-  const left = leftRaw ? leftRaw.split(':').filter(Boolean) : [];
-  const right = rightRaw ? rightRaw.split(':').filter(Boolean) : [];
-  const missing = 8 - left.length - right.length;
-  if (missing < 0 || (value.includes('::') && missing < 1) || (!value.includes('::') && missing !== 0)) {
-    return null;
-  }
-  const groups = [...left, ...Array(missing).fill('0'), ...right];
-  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
-  return groups.reduce((result, group) => (result << 16n) | BigInt(Number.parseInt(group, 16)), 0n);
-}
-
-function ipv6InCidr(value, base, prefix) {
-  const shift = BigInt(128 - prefix);
-  return (value >> shift) === (ipv6ToBigInt(base) >> shift);
-}
-
-// Special-purpose ranges inside global unicast 2000::/3. Everything outside
-// 2000::/3 is blocked outright, which covers ::, ::1, IPv4-mapped and
-// IPv4-translated forms, NAT64 (64:ff9b::/96 and 64:ff9b:1::/48), discard
-// 100::/64, unique-local fc00::/7, link-local fe80::/10, site-local
-// fec0::/10 and multicast ff00::/8 without fragile string prefixes.
-const BLOCKED_IPV6_CIDRS = [
-  ['2001::', 23], // IETF special-purpose block (Teredo, benchmarking, ORCHID, ...)
-  ['2001:db8::', 32], // documentation (already inside the /23, kept explicit)
-  ['2002::', 16], // 6to4, embeds an IPv4 address
-  ['3fff::', 20], // documentation
-  ['5f00::', 16], // SRv6 SIDs
-];
-
-function isBlockedIp(address) {
-  if (typeof address !== 'string') return true;
-  const clean = address.replace(/^\[|\]$/g, '').split('%')[0];
-  if (net.isIPv4(clean)) return isBlockedIpv4(clean);
-  if (net.isIPv6(clean)) {
-    const value = ipv6ToBigInt(clean);
-    if (value === null) return true;
-    if (!ipv6InCidr(value, '2000::', 3)) return true;
-    return BLOCKED_IPV6_CIDRS.some(([base, prefix]) => ipv6InCidr(value, base, prefix));
-  }
-  return true;
-}
-
-// Backwards-compatible name from the first hardening pass.
-const isPrivateIp = isBlockedIp;
-
-// ---------------------------------------------------------------------------
 // Endpoint validation and DNS pinning
 // ---------------------------------------------------------------------------
-
-function normalizeHostname(hostname) {
-  return hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-}
 
 function normalizeHttpsProxy(raw) {
   if (!raw) return null;
@@ -313,9 +238,11 @@ function normalizeHttpsProxy(raw) {
   let username = '', password = '';
   try { username = decodeURIComponent(url.username); password = decodeURIComponent(url.password); }
   catch { throw new Error('MCP_BRIDGE_HTTPS_PROXY credentials are invalid.'); }
+  const hostname = normalizeHostname(url.hostname);
+  if (!hostname) throw new Error('MCP_BRIDGE_HTTPS_PROXY hostname is invalid.');
   return {
     protocol: url.protocol,
-    hostname: normalizeHostname(url.hostname),
+    hostname,
     port: url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80),
     username, password,
   };
@@ -342,24 +269,21 @@ async function resolveEndpoint(rawEndpoint, options) {
   }
 
   // WHATWG URL parsing already normalizes decimal/octal/hex IPv4 forms and
-  // percent-encoded hosts to dotted-quad, so literal checks see the real IP.
-  const hostname = normalizeHostname(url.hostname);
-  if (!hostname || hostname.includes('%') || hostname.includes('_')) {
-    throw new BridgeError('INVALID_ENDPOINT', 'The MCP endpoint hostname is invalid.');
+  // percent-encoded hosts to dotted-quad, so literal checks see the real
+  // IP. Stage 5 egress profile then decides port/origin/dynamic policy on
+  // the IDNA-normalized hostname, before DNS or proxy CONNECT, so direct
+  // and proxy paths enforce identical destination policy.
+  let egress;
+  try {
+    egress = assertEgressAllowed(url, options.egress, {
+      allowPrivate: Boolean(options.allowPrivateEndpoints),
+      dynamic: Boolean(options.dynamic),
+    });
+  } catch (error) {
+    throw new BridgeError(error.type || 'EGRESS_DENIED', error.message, error.status || 403);
   }
+  const hostname = egress.hostname;
   url.hostname = net.isIPv6(hostname) ? `[${hostname}]` : hostname;
-
-  if (!options.allowPrivateEndpoints) {
-    if (
-      hostname === 'localhost' ||
-      hostname.endsWith('.localhost') ||
-      hostname.endsWith('.local') ||
-      hostname.endsWith('.internal') ||
-      hostname.endsWith('.home.arpa')
-    ) {
-      throw new BridgeError('INVALID_ENDPOINT', 'Private or local MCP destinations are not allowed.');
-    }
-  }
 
   const signal = options.signal;
   if (signal?.aborted) {
@@ -368,14 +292,14 @@ async function resolveEndpoint(rawEndpoint, options) {
   if (options.httpsProxy && url.protocol === 'https:') {
     // Explicit operator-configured egress proxy: the proxy resolves and
     // connects to the public hostname (required behind fake-IP DNS and
-    // corporate egress controls). Literal/local/intranet targets remain
-    // blocked here; the trusted proxy must also enforce its egress policy.
-    if (!options.allowPrivateEndpoints) {
-      if (net.isIP(hostname) ? isBlockedIp(hostname) : !hostname.includes('.')) {
-        throw new BridgeError('INVALID_ENDPOINT', 'Private or local MCP destinations are not allowed.');
-      }
-    }
-    return { url, hostname, addresses: [{ proxy: true }], viaProxy: true };
+    // corporate egress controls). Egress profile, port allowlist, exact
+    // origin, literal/local/metadata targets were already enforced
+    // above; what the gateway cannot see is the proxy's own DNS answer,
+    // so the proxy must also block private/metadata space after
+    // resolution (verify with `admin.js egress verify-proxy`, attest
+    // with MCP_BRIDGE_PROXY_EGRESS_POLICY_VERIFIED=true).
+    return { url, hostname, port: egress.port, origin: egress.origin,
+      addresses: [{ proxy: true }], viaProxy: true };
   }
   if (signal?.aborted) {
     throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
@@ -441,7 +365,7 @@ async function resolveEndpoint(rawEndpoint, options) {
     throw new BridgeError('INVALID_ENDPOINT', 'Private or local MCP destinations are not allowed.');
   }
 
-  return { url, hostname, addresses: checked };
+  return { url, hostname, port: egress.port, origin: egress.origin, addresses: checked };
 }
 
 async function validateEndpoint(rawEndpoint, options) {
@@ -602,6 +526,7 @@ function createGateway(userConfig = {}) {
     auditEnabled: true, auditFile: '', auditLog: null, foundation: null, oauth: null,
     dnsLookup: dns.lookup,
     httpsProxy: '',
+    quotas: null, egress: null, proxyEgressPolicyVerified: false,
     transportImpl: null,
     tlsCa: undefined,
     now: () => Date.now(),
@@ -612,6 +537,34 @@ function createGateway(userConfig = {}) {
   config.servers = normalizeServers(config.servers, {});
   config.policy = normalizePolicy(config.policy || {}, 'policy');
   config.httpsProxy = normalizeHttpsProxy(config.httpsProxy);
+  // Stage 5 tenancy: durable quota counters/profiles/jobs in product
+  // mode, bounded in-memory equivalents in legacy mode. Explicit
+  // gateway quotas/egress override the foundation defaults.
+  config.egress = normalizeEgressProfile(config.egress || {}, 'egress',
+    { allowPrivate: config.allowPrivateEndpoints });
+  if (config.egress.requireDynamicAllowlist === undefined) {
+    // Dynamic destinations are admin-allowlisted by default in product
+    // mode; legacy mode keeps policy-gated dynamic servers under the
+    // public-https port profile unless the operator requires a list.
+    config.egress.requireDynamicAllowlist = config.foundation?.mode === 'product';
+  }
+  config.quotas = normalizeQuotas(config.quotas || {});
+  let tenancy = config.foundation?.tenancy || null;
+  if (tenancy && (userConfig.quotas || userConfig.egress)) {
+    // Mutate defaults in place so every holder of the foundation
+    // tenancy reference sees the same profiles/counters.
+    tenancy.defaultQuotas = config.quotas;
+    tenancy.defaultEgress = config.egress;
+    tenancy.allowPrivate = config.allowPrivateEndpoints;
+    tenancy.profileCache.clear();
+  }
+  if (!tenancy) {
+    tenancy = new TenancyService(config.foundation?.database || null,
+      config.foundation?.audit || null,
+      { quotas: config.quotas, egress: config.egress,
+        allowPrivate: config.allowPrivateEndpoints, now: config.now });
+    if (config.foundation) config.foundation.tenancy = tenancy;
+  }
   const sessions = new Map();
   const clientSessions = new Map();
   const registries = new Map();
@@ -753,6 +706,41 @@ function createGateway(userConfig = {}) {
     };
   }
 
+  // Quota consumption with audit on denial. QuotaError becomes a 429
+  // BridgeError carrying metric + retry-after; the destination/arguments
+  // are never included.
+  async function consumeQuota(principal, amounts, { serverId = null } = {}) {
+    try {
+      return await tenancy.consume(principal, amounts, { serverId });
+    } catch (error) {
+      if (error instanceof QuotaError) {
+        audit({ event: 'quota_exceeded', principal: principal?.id,
+          tenantId: principal?.tenantId, userId: principal?.userId,
+          tokenId: principal?.tokenId, role: principal?.role,
+          server: serverId, outcome: 'denied', errorType: 'QUOTA_EXCEEDED',
+          metric: error.metric });
+        const denied = new BridgeError('QUOTA_EXCEEDED', error.message, 429);
+        denied.metric = error.metric;
+        denied.retryAfterMs = error.retryAfterMs;
+        throw denied;
+      }
+      throw error;
+    }
+  }
+  async function egressProfileFor(principal, definition = null) {
+    if (definition?.egress) return definition.egress;
+    if (principal?.tenantId) return (await tenancy.profileFor(principal.tenantId)).egress;
+    return config.egress;
+  }
+  function registryKey(principal) {
+    // Explicit tenant-prefixed cache/registry key: catalogs, dynamic
+    // servers and upstream sessions are never shared across tenants or
+    // users, even when server IDs collide.
+    return principal?.tenantId
+      ? `tenant:${principal.tenantId}:user:${principal.userId}`
+      : `principal:${principal?.id || 'unauthenticated'}`;
+  }
+
   // One pinned HTTP(S) request: DNS was resolved and validated once, and the
   // socket connects to that exact address. TLS SNI and certificate identity
   // still use the original hostname, and the Host header is preserved. With
@@ -799,7 +787,7 @@ function createGateway(userConfig = {}) {
 
     async function proxyTlsSocket() {
       const proxy = config.httpsProxy;
-      const authority = `${net.isIPv6(hostname) ? `[${hostname}]` : hostname}:${targetPort}`;
+      const authority = connectAuthority(hostname, targetPort);
       const proxyTransport = proxy.protocol === 'https:' ? https : http;
       const proxyHeaders = { host: authority, 'proxy-connection': 'keep-alive' };
       if (proxy.username || proxy.password) {
@@ -1125,7 +1113,8 @@ function createGateway(userConfig = {}) {
     // Resolve and validate on every request, then pin the socket to a
     // validated address. A later DNS answer that turns private is rejected
     // before connecting, and the transport never re-resolves the hostname.
-    const resolved = await resolveEndpoint(sessionLike.endpoint, { ...config, signal, deadline });
+    const resolved = await resolveEndpoint(sessionLike.endpoint, { ...config, signal, deadline,
+      egress: sessionLike.egress || config.egress, dynamic: Boolean(sessionLike.dynamic) });
     const headers = {
       'content-type': options.contentType || 'application/json',
       accept: options.accept || 'application/json, text/event-stream',
@@ -1295,12 +1284,14 @@ function createGateway(userConfig = {}) {
     pendingConnects += 1;
     pendingByPrincipal.set(principal.id, pendingOwned + 1);
     try {
+      await consumeQuota(principal, { dynamic_servers: 1, cost_units: 10 });
       if (typeof params.endpoint !== 'string') {
         throw new BridgeError('INVALID_ENDPOINT', 'A valid MCP endpoint URL is required.');
       }
       const endpoint = params.endpoint;
       const headers = sanitizeForwardedHeaders(params.headers);
-      const draft = { endpoint, headers, sessionId: null, protocolVersion: null };
+      const draft = { endpoint, headers, sessionId: null, protocolVersion: null,
+        dynamic: true, egress: await egressProfileFor(principal) };
       const initializeId = crypto.randomUUID();
       const initialized = await remoteRequest(draft, {
         jsonrpc: '2.0',
@@ -1321,8 +1312,12 @@ function createGateway(userConfig = {}) {
       const session = {
         id: crypto.randomBytes(32).toString('base64url'),
         ownerId: principal.id,
+        tenantId: principal.tenantId || null,
+        userId: principal.userId || null,
         endpoint,
         headers,
+        dynamic: true,
+        egress: draft.egress,
         sessionId: initialized.sessionId,
         protocolVersion: negotiatedProtocol,
         serverInfo: capStoredJson(result?.serverInfo),
@@ -1362,7 +1357,8 @@ function createGateway(userConfig = {}) {
   function getSession(connectionId, principal, req) {
     cleanup();
     const session = typeof connectionId === 'string' ? sessions.get(connectionId) : undefined;
-    if (!session || session.ownerId !== principal.id) {
+    if (!session || session.ownerId !== principal.id ||
+        (session.tenantId || null) !== (principal.tenantId || null)) {
       // Stricter bucket for guessing/enumeration attempts. The error is the
       // same for unknown, expired and other-owner IDs.
       checkRateLimit(`failed-lookup|${clientKey(req)}|${principal.id}`, config.failedLookupLimitMax);
@@ -1386,7 +1382,8 @@ function createGateway(userConfig = {}) {
       server: event.server || null,
       tool: event.tool || null, outcome: event.outcome || null,
       duration_ms: event.durationMs ?? null, response_bytes: event.responseBytes ?? null,
-      error_type: event.errorType || null,
+      error_type: event.errorType || null, metric: event.metric || null,
+      origin: event.origin || null,
     };
     try {
       if (typeof config.auditLog === 'function') config.auditLog(safe);
@@ -1399,7 +1396,7 @@ function createGateway(userConfig = {}) {
         actorId: safe.user_id || safe.principal, eventType: safe.event,
         resourceType: safe.server ? 'mcp_server' : null, resourceId: safe.server,
         outcome: safe.outcome === 'error' ? 'error' : 'ok',
-        details: { tool: safe.tool, token_id: safe.token_id, role: safe.role, duration_ms: safe.duration_ms, response_bytes: safe.response_bytes, error_type: safe.error_type },
+        details: { tool: safe.tool, token_id: safe.token_id, role: safe.role, duration_ms: safe.duration_ms, response_bytes: safe.response_bytes, error_type: safe.error_type, metric: safe.metric, origin: safe.origin },
       }).catch(() => config.foundation.logger?.error('durable_audit_failed', { event_type: safe.event }));
     }
   }
@@ -1483,17 +1480,19 @@ function createGateway(userConfig = {}) {
     return policy;
   }
   function registryFor(principal) {
-    let registry = registries.get(principal.id);
-    if (!registry) { registry = new Map(); registries.set(principal.id, registry); }
+    const key = registryKey(principal);
+    let registry = registries.get(key);
+    if (!registry) { registry = new Map(); registries.set(key, registry); }
     for (const definition of config.servers) {
-      if (!registry.has(definition.id)) registry.set(definition.id, newServerState(definition, false));
+      if (!registry.has(definition.id)) registry.set(definition.id, newServerState(definition, false, principal));
     }
     return registry;
   }
-  function newServerState(definition, dynamic) {
+  function newServerState(definition, dynamic, principal = null) {
     return {
-      definition, dynamic, connected: false, connecting: null, active: 0,
-      upstream: { endpoint: definition.endpoint, headers: sanitizeForwardedHeaders(definition.headers), sessionId: null, protocolVersion: null, timeoutMs: definition.timeoutMs },
+      definition, dynamic, connected: false, connecting: null, catalogRefreshing: null, active: 0,
+      cacheKey: `${registryKey(principal)}:server:${definition.id}`,
+      upstream: { endpoint: definition.endpoint, headers: sanitizeForwardedHeaders(definition.headers), sessionId: null, protocolVersion: null, timeoutMs: definition.timeoutMs, dynamic, egress: definition.egress },
       serverInfo: null, capabilities: null, catalog: null, catalogExpiresAt: 0,
       lastUsedAt: null, lastErrorType: null,
       oauth: definition.oauth ? { ...definition.oauth, accessToken: null, expiresAt: 0, refreshToken: definition.oauth.refreshToken || null } : null,
@@ -1507,10 +1506,11 @@ function createGateway(userConfig = {}) {
       server_info: state.serverInfo, catalog_cached: Boolean(state.catalog && state.catalogExpiresAt > config.now()),
       tool_count: state.catalog?.tools.length ?? null, resource_count: state.catalog?.resources.length ?? null,
       prompt_count: state.catalog?.prompts.length ?? null, last_used_at: state.lastUsedAt, last_error_type: state.lastErrorType,
-      oauth_configured: Boolean(state.oauth) };
+      oauth_configured: Boolean(state.oauth),
+      egress_profile: (state.definition.egress || config.egress).profile };
   }
-  async function secureJsonRequest(url, { method='GET', headers={}, body='', contentType, signal, timeoutMs } = {}) {
-    const fake = { endpoint: url, headers: {}, sessionId: null, protocolVersion: null, timeoutMs };
+  async function secureJsonRequest(url, { method='GET', headers={}, body='', contentType, signal, timeoutMs, egress } = {}) {
+    const fake = { endpoint: url, headers: {}, sessionId: null, protocolVersion: null, timeoutMs, egress };
     const response = await remoteRequest(fake, {}, signal, { method, rawBody: body, headers, contentType, accept: 'application/json', expectJsonRpc: false, timeoutMs });
     return response.data;
   }
@@ -1519,9 +1519,10 @@ function createGateway(userConfig = {}) {
   // and deadline limits as MCP traffic, but non-2xx statuses are returned
   // (OAuth error responses are protocol data for the library, never
   // reflected to gateway callers).
-  async function rawRemoteRequest(url, { method = 'GET', headers = {}, body = '', signal, timeoutMs } = {}) {
+  async function rawRemoteRequest(url, { method = 'GET', headers = {}, body = '', signal, timeoutMs, egress } = {}) {
     const deadline = Date.now() + (timeoutMs || config.requestTimeoutMs);
-    const resolved = await resolveEndpoint(url, { ...config, signal, deadline });
+    const resolved = await resolveEndpoint(url, { ...config, signal, deadline,
+      egress: egress || config.egress });
     const requestHeaders = { accept: 'application/json', ...headers };
     let lastError = null;
     for (const address of resolved.addresses.slice(0, 4)) {
@@ -1569,11 +1570,12 @@ function createGateway(userConfig = {}) {
     }
     const result = await rawRemoteRequest(String(url), {
       method: options.method || 'GET', headers, body, signal: options.signal || null,
+      egress: options.egress,
     });
     return new Response(result.text, { status: result.status, headers: result.headers });
   }
-  async function fetchJsonPinned(url, { signal, timeoutMs } = {}) {
-    return secureJsonRequest(url, { signal, timeoutMs });
+  async function fetchJsonPinned(url, { signal, timeoutMs, egress } = {}) {
+    return secureJsonRequest(url, { signal, timeoutMs, egress });
   }
   // Attach egress transport to the vault and build gateway OAuth verifiers.
   // Defined here because the gateway owns SSRF/proxy policy.
@@ -1699,13 +1701,27 @@ function createGateway(userConfig = {}) {
     }
     throw new BridgeError('AUTH_REQUIRED', 'OAuth authorization is required for this MCP server.', 401);
   }
-  async function upstreamRequest(principal, state, method, params, signal) {
+  async function upstreamRequest(principal, state, method, params, signal, options = {}) {
     assertServerAllowed(principal, state.definition);
     const maxConcurrent = state.definition.maxConcurrent || 5;
     if (state.active >= maxConcurrent) throw new BridgeError('RATE_LIMITED', 'Too many concurrent requests for this MCP server.', 429);
+    // Noisy-neighbor bulkheads: tenant, user, tenant+server and global
+    // per-server concurrency, fail-fast (no unbounded queue).
+    let releaseBulkheads;
+    try {
+      releaseBulkheads = await tenancy.acquireUpstreamBulkheads(principal, state.definition.id);
+    } catch (error) {
+      if (error instanceof QuotaError) {
+        const denied = new BridgeError('QUOTA_EXCEEDED', error.message, 429);
+        denied.metric = error.metric; denied.retryAfterMs = error.retryAfterMs;
+        throw denied;
+      }
+      throw error;
+    }
     state.active += 1;
     const started = Date.now();
     try {
+      state.upstream.egress = await egressProfileFor(principal, state.definition);
       const authHeaders = await upstreamAuthHeaders(principal, state, signal);
       const baseHeaders = { ...state.upstream.headers };
       if (config.foundation?.mode === 'product' && !sharedCredentialAllowed(state)) {
@@ -1717,19 +1733,34 @@ function createGateway(userConfig = {}) {
       state.upstream.sessionId = response.sessionId;
       state.lastUsedAt = new Date(config.now()).toISOString(); state.lastErrorType = null;
       const result = unwrapRemote(response.data);
-      audit({ event: 'upstream_request', principal: principal.id, tenantId: principal.tenantId, userId: principal.userId, tokenId: principal.tokenId, role: principal.role, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'ok', durationMs: Date.now()-started, responseBytes: Buffer.byteLength(JSON.stringify(result ?? null)) });
+      const responseBytes = Buffer.byteLength(JSON.stringify(result ?? null));
+      audit({ event: 'upstream_request', principal: principal.id, tenantId: principal.tenantId, userId: principal.userId, tokenId: principal.tokenId, role: principal.role, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'ok', durationMs: Date.now()-started, responseBytes });
+      // Response-byte budget. Reads/catalog/search results are withheld
+      // when the budget is exhausted; a write that may already have
+      // executed upstream is always reported truthfully (record mode)
+      // and the exhausted budget blocks subsequent work.
+      try {
+        await consumeQuota(principal, { response_bytes: responseBytes },
+          { serverId: state.definition.id });
+      } catch (error) {
+        if (options.byteQuotaMode !== 'record') throw error;
+      }
       return result;
     } catch (error) {
       state.lastErrorType = error?.type || 'INTERNAL_ERROR';
       audit({ event: 'upstream_request', principal: principal.id, tenantId: principal.tenantId, userId: principal.userId, tokenId: principal.tokenId, role: principal.role, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'error', durationMs: Date.now()-started, errorType: state.lastErrorType });
       throw error;
-    } finally { state.active = Math.max(0, state.active - 1); }
+    } finally {
+      state.active = Math.max(0, state.active - 1);
+      releaseBulkheads();
+    }
   }
   async function ensureConnected(principal, state, signal) {
     assertServerAllowed(principal, state.definition);
     if (state.connected) return state;
     if (state.connecting) return state.connecting;
     state.connecting = (async () => {
+      state.upstream.egress = await egressProfileFor(principal, state.definition);
       const authHeaders = await upstreamAuthHeaders(principal, state, signal);
       const baseHeaders = { ...state.upstream.headers };
       if (config.foundation?.mode === 'product' && !sharedCredentialAllowed(state)) {
@@ -1762,19 +1793,28 @@ function createGateway(userConfig = {}) {
   async function ensureCatalog(principal, state, signal, force=false) {
     await ensureConnected(principal, state, signal);
     if (!force && state.catalog && state.catalogExpiresAt > config.now()) return state.catalog;
-    const caps = state.capabilities || {};
-    // Fetch one catalog type at a time per server. Parallel catalog calls
-    // must not fail merely because an operator set maxConcurrent below 3;
-    // different servers still refresh in parallel at the registry layer.
-    const tools = await fetchCatalogPage(principal, state, 'tools/list', 'tools', signal)
-      .catch(e => { if (caps.tools) throw e; return []; });
-    const resources = caps.resources
-      ? await fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : [];
-    const prompts = caps.prompts
-      ? await fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : [];
-    state.catalog = { tools, resources, prompts };
-    state.catalogExpiresAt = config.now() + config.catalogTtlMs;
-    return state.catalog;
+    // Single-flight per tenant/user/server cache key: concurrent searches
+    // share one refresh instead of stampeding the upstream, and only the
+    // actual refresh consumes catalog quota.
+    if (state.catalogRefreshing) return state.catalogRefreshing;
+    state.catalogRefreshing = (async () => {
+      await consumeQuota(principal, { catalog_refreshes: 1, cost_units: 5 },
+        { serverId: state.definition.id });
+      const caps = state.capabilities || {};
+      // Fetch one catalog type at a time per server. Parallel catalog calls
+      // must not fail merely because an operator set maxConcurrent below 3;
+      // different servers still refresh in parallel at the registry layer.
+      const tools = await fetchCatalogPage(principal, state, 'tools/list', 'tools', signal)
+        .catch(e => { if (caps.tools) throw e; return []; });
+      const resources = caps.resources
+        ? await fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : [];
+      const prompts = caps.prompts
+        ? await fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : [];
+      state.catalog = { tools, resources, prompts };
+      state.catalogExpiresAt = config.now() + config.catalogTtlMs;
+      return state.catalog;
+    })().finally(() => { state.catalogRefreshing = null; });
+    return state.catalogRefreshing;
   }
   function getState(principal, serverId) {
     if (typeof serverId !== 'string' || !serverId) throw new BridgeError('INVALID_ARGUMENTS', 'server_id is required.');
@@ -1828,12 +1868,14 @@ function createGateway(userConfig = {}) {
     return { content: [{ type:'text', text: JSON.stringify(value) }], structuredContent: value, isError:false };
   }
   const DEFINITE_EXECUTION_FAILURES = new Set(['POLICY_DENIED','FORBIDDEN','RATE_LIMITED',
+    'QUOTA_EXCEEDED','EGRESS_DENIED',
     'AUTH_REQUIRED','INVALID_ARGUMENTS','INVALID_ENDPOINT','UNKNOWN_TOOL','UNKNOWN_SERVER','REMOTE_TOOL_ERROR']);
-  async function executeTracked(principal, state, tool, toolArgs, signal, execution, begin) {
+  async function executeTracked(principal, state, tool, toolArgs, signal, execution, begin, classification = 'unknown') {
     const record = execution || await begin();
     try {
       const result = await upstreamRequest(principal, state, 'tools/call',
-        { name: tool.name, arguments: toolArgs }, signal);
+        { name: tool.name, arguments: toolArgs }, signal,
+        { byteQuotaMode: classification === 'read' ? 'withhold' : 'record' });
       const text = canonicalJson(result ?? null);
       try {
         await config.foundation.approvals.finishExecution(principal, record.id,
@@ -1864,7 +1906,11 @@ function createGateway(userConfig = {}) {
           'Legacy mode restricts write/unknown tools: confirm_write is a deprecated no-op and does not approve writes. ' +
           'Migrate to product mode approvals, or explicitly set writePolicy:"allow" for permissive legacy mode.', 403);
       }
-      return upstreamRequest(principal, state, 'tools/call', { name: tool.name, arguments: toolArgs }, signal);
+      await consumeQuota(principal,
+        { tool_calls: 1, cost_units: hintedRead ? 1 : 5 },
+        { serverId: state.definition.id });
+      return upstreamRequest(principal, state, 'tools/call', { name: tool.name, arguments: toolArgs }, signal,
+        { byteQuotaMode: hintedRead ? 'withhold' : 'record' });
     }
     const approvals = config.foundation?.approvals;
     if (!approvals) throw new BridgeError('POLICY_DENIED', 'Approval service is unavailable; writes fail closed.', 503);
@@ -1880,11 +1926,14 @@ function createGateway(userConfig = {}) {
       requireScope(principal, ['mcp:call']);
       requireScope(principal, ['mcp:write:request']);
     }
+    const costUnits = { read: 1, write: 5, destructive: 10, unknown: 5 }[classification];
+    await consumeQuota(principal, { tool_calls: 1, cost_units: costUnits },
+      { serverId: state.definition.id });
     const begin = () => approvals.beginExecution(principal, {
       serverId: state.definition.id, toolName: tool.name, classification, catalogDigest,
       policyVersion, args: toolArgs, idempotencyKey: args.idempotency_key });
     if (classification === 'read') {
-      return executeTracked(principal, state, tool, toolArgs, signal, null, begin);
+      return executeTracked(principal, state, tool, toolArgs, signal, null, begin, classification);
     }
     const grant = policy.grant || {};
     const writePolicy = productWritePolicy(principal, state.definition, grant);
@@ -1897,9 +1946,24 @@ function createGateway(userConfig = {}) {
     // Grant "allow" only ever covers operator-classified low-risk writes.
     // Destructive and unknown tools always require human approval.
     if (classification === 'write' && writePolicy === 'allow' && !args.approval_id) {
-      return executeTracked(principal, state, tool, toolArgs, signal, null, begin);
+      return executeTracked(principal, state, tool, toolArgs, signal, null, begin, classification);
     }
     if (!args.approval_id) {
+      // Approval spam controls: per-window quota plus standing pending
+      // caps per tenant/user, checked before creating the approval.
+      await consumeQuota(principal, { approvals: 1, cost_units: 2 },
+        { serverId: state.definition.id });
+      const profile = await tenancy.profileFor(principal.tenantId);
+      const [pendingTenant, pendingUser] = await Promise.all([
+        tenancy.countPendingApprovals(principal.tenantId),
+        tenancy.countPendingApprovals(principal.tenantId, principal.userId)]);
+      if (pendingTenant >= profile.quotas.maxPendingApprovalsPerTenant ||
+          pendingUser >= profile.quotas.maxPendingApprovalsPerUser) {
+        const denied = new BridgeError('QUOTA_EXCEEDED',
+          'Too many pending approvals for this tenant. Try again later.', 429);
+        denied.metric = 'approvals'; denied.retryAfterMs = 60_000;
+        throw denied;
+      }
       const requiredApprovals = grant.required_approvers ??
         (classification === 'write' ? 1 : 2);
       const { approval, nonce } = await approvals.requestApproval(principal, {
@@ -1920,7 +1984,7 @@ function createGateway(userConfig = {}) {
     const { execution } = await approvals.consumeApproval(principal, {
       approvalId: args.approval_id, nonce: args.approval_nonce, serverId: state.definition.id, serverOrigin: origin,
       toolName: tool.name, classification, catalogDigest, policyVersion, args: toolArgs });
-    return executeTracked(principal, state, tool, toolArgs, signal, execution, begin);
+    return executeTracked(principal, state, tool, toolArgs, signal, execution, begin, classification);
   }
   async function executeMetaTool(principal, name, args, signal) {
     if (!args || typeof args!=='object' || Array.isArray(args)) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object.');
@@ -1930,17 +1994,82 @@ function createGateway(userConfig = {}) {
     const limit = Math.min(Math.max(Number.parseInt(args.limit,10)||config.maxSearchResults,1), config.maxSearchResults, 100);
     if (name === 'list_servers') {
       const states=[...registryFor(principal).values()];
-      if (args.refresh) await Promise.allSettled(states.map(s=>ensureCatalog(principal,s,signal,true)));
-      return toolResult({ servers: states.map(s=>publicServer(principal,s)) });
+      let truncatedServers = 0;
+      if (args.refresh) {
+        const profile = await tenancy.profileFor(principal.tenantId);
+        const fanout = states.slice(0, profile.quotas.maxSearchFanoutServers);
+        truncatedServers = states.length - fanout.length;
+        await consumeQuota(principal,
+          { search_fanout: Math.max(1, fanout.length), cost_units: Math.max(1, fanout.length) });
+        await Promise.allSettled(fanout.map(s=>ensureCatalog(principal,s,signal,true)));
+      }
+      return toolResult({ servers: states.map(s=>publicServer(principal,s)),
+        ...(truncatedServers ? { truncated_servers: truncatedServers } : {}) });
     }
     if (name === 'add_dynamic_server') {
-      if (!effectivePolicy(principal).allowDynamicServers) throw new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403);
+      // Dynamic-server governance: off unless policy allows, tenant
+      // owner/admin only in product mode, admin exact-origin allowlist
+      // (required by default in product mode), creation quota + standing
+      // caps, audit on add/deny, rollback if the first catalog fails.
+      const denyDynamic = (error) => {
+        audit({ event: 'dynamic_server_denied', principal: principal.id,
+          tenantId: principal.tenantId, userId: principal.userId,
+          tokenId: principal.tokenId, role: principal.role,
+          server: typeof args.id === 'string' ? args.id.slice(0, 64) : null,
+          outcome: 'denied', errorType: error.type || 'POLICY_DENIED' });
+        throw error;
+      };
+      if (!effectivePolicy(principal).allowDynamicServers) {
+        denyDynamic(new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403));
+      }
+      if (principal.tenantId && !['owner','admin'].includes(principal.role)) {
+        denyDynamic(new BridgeError('FORBIDDEN','Only a tenant owner/admin can add dynamic MCP servers.',403));
+      }
       const definition = normalizeServers([{id:args.id,endpoint:args.endpoint,name:args.name,description:args.description}],{})[0];
       const registry=registryFor(principal);
       if (registry.has(definition.id)) throw new BridgeError('INVALID_ARGUMENTS','server_id already exists.');
-      if (registry.size>=200) throw new BridgeError('SESSION_LIMIT','Too many MCP servers for this user.',429);
-      definition.dynamic=true; const state=newServerState(definition,true); registry.set(definition.id,state);
-      await ensureCatalog(principal,state,signal,true);
+      const profile = await tenancy.profileFor(principal.tenantId);
+      const dynamicForUser = [...registry.values()].filter((entry) => entry.dynamic).length;
+      let dynamicForTenant = dynamicForUser;
+      if (principal.tenantId) {
+        dynamicForTenant = 0;
+        for (const [key, entries] of registries) {
+          if (key.startsWith(`tenant:${principal.tenantId}:`)) {
+            dynamicForTenant += [...entries.values()].filter((entry) => entry.dynamic).length;
+          }
+        }
+      }
+      if (dynamicForUser >= profile.quotas.maxDynamicServersPerUser ||
+          dynamicForTenant >= profile.quotas.maxDynamicServersPerTenant ||
+          registry.size >= 200) {
+        denyDynamic(new BridgeError('QUOTA_EXCEEDED','Dynamic MCP server quota exceeded for this tenant.',429));
+      }
+      definition.dynamic = true;
+      definition.egress = profile.egress;
+      // Validate egress (port/origin/allowlist/private) before any quota
+      // consumption or network attempt; origin only is audited.
+      let origin = null;
+      try {
+        const parsed = new URL(definition.endpoint);
+        origin = assertEgressAllowed(parsed, profile.egress, {
+          allowPrivate: config.allowPrivateEndpoints, dynamic: true }).origin;
+      } catch (error) {
+        denyDynamic(new BridgeError(error.type || 'EGRESS_DENIED', error.message, error.status || 403));
+      }
+      await consumeQuota(principal, { dynamic_servers: 1, cost_units: 10 },
+        { serverId: definition.id });
+      const state = newServerState(definition, true, principal);
+      registry.set(definition.id, state);
+      try {
+        await ensureCatalog(principal, state, signal, true);
+      } catch (error) {
+        registry.delete(definition.id);
+        denyDynamic(error);
+      }
+      audit({ event: 'dynamic_server_added', principal: principal.id,
+        tenantId: principal.tenantId, userId: principal.userId,
+        tokenId: principal.tokenId, role: principal.role,
+        server: definition.id, origin, outcome: 'ok' });
       return toolResult({ server: publicServer(principal,state) });
     }
     if (name === 'manage_server') {
@@ -1953,7 +2082,12 @@ function createGateway(userConfig = {}) {
       return toolResult({ server: publicServer(principal,state) });
     }
     if (['search_tools','list_resources','list_prompts'].includes(name)) {
-      const states=args.server_id?[getState(principal,args.server_id)]:[...registryFor(principal).values()].filter(s=>{try{assertServerAllowed(principal,s.definition);return true;}catch{return false;}});
+      const allStates=args.server_id?[getState(principal,args.server_id)]:[...registryFor(principal).values()].filter(s=>{try{assertServerAllowed(principal,s.definition);return true;}catch{return false;}});
+      const profile = await tenancy.profileFor(principal.tenantId);
+      const states = allStates.slice(0, profile.quotas.maxSearchFanoutServers);
+      const truncatedServers = allStates.length - states.length;
+      await consumeQuota(principal,
+        { search_fanout: Math.max(1, states.length), cost_units: Math.max(1, states.length) });
       const settled=await Promise.allSettled(states.map(async state=>({state,catalog:await ensureCatalog(principal,state,signal),
         classifications: principal.tenantId && config.foundation?.approvals
           ? await config.foundation.approvals.getClassifications(principal.tenantId, state.definition.id).catch(()=>new Map())
@@ -1967,7 +2101,7 @@ function createGateway(userConfig = {}) {
         if(name==='list_prompts') for(const pr of catalog.prompts){const score=searchScore(query,[pr.name,pr.description,state.definition.id]); if(score>0) results.push({server_id:state.definition.id,...pr,score});}
       }
       results.sort((a,b)=>b.score-a.score || String(a.name).localeCompare(String(b.name)));
-      return toolResult({ results:results.slice(0,limit), total_matches:results.length, unavailable_servers:errors.length });
+      return toolResult({ results:results.slice(0,limit), total_matches:results.length, unavailable_servers:errors.length, ...(truncatedServers ? { truncated_servers: truncatedServers } : {}) });
     }
     if (name === 'describe_tool' || name === 'call_tool') {
       const state=getState(principal,args.server_id); const catalog=await ensureCatalog(principal,state,signal);
@@ -1995,18 +2129,35 @@ function createGateway(userConfig = {}) {
     if (name === 'read_resource') {
       const state=getState(principal,args.server_id);
       if(typeof args.uri!=='string'||!args.uri||args.uri.length>4096) throw new BridgeError('INVALID_ARGUMENTS','uri is required.');
+      await consumeQuota(principal, { tool_calls: 1, cost_units: 2 }, { serverId: state.definition.id });
       await ensureConnected(principal,state,signal);
       return toolResult(await upstreamRequest(principal,state,'resources/read',{uri:args.uri},signal));
     }
     if (name === 'get_prompt') {
       const state=getState(principal,args.server_id);
       if(typeof args.name!=='string'||!args.name) throw new BridgeError('INVALID_ARGUMENTS','name is required.');
+      await consumeQuota(principal, { tool_calls: 1, cost_units: 2 }, { serverId: state.definition.id });
       await ensureConnected(principal,state,signal);
       return toolResult(await upstreamRequest(principal,state,'prompts/get',{name:args.name,arguments:args.arguments||{}},signal));
     }
     throw new BridgeError('UNKNOWN_TOOL','Unknown gateway tool.',404);
   }
   async function startOAuth(principal, serverId, signal) {
+    await consumeQuota(principal, { oauth_flows: 1, cost_units: 5 },
+      { serverId: typeof serverId === 'string' ? serverId : null });
+    if (principal.tenantId) {
+      const profile = await tenancy.profileFor(principal.tenantId);
+      const [activeTenant, activeUser] = await Promise.all([
+        tenancy.countActiveOAuthFlows(principal.tenantId),
+        tenancy.countActiveOAuthFlows(principal.tenantId, principal.userId)]);
+      if (activeTenant >= profile.quotas.maxActiveOAuthFlowsPerTenant ||
+          activeUser >= profile.quotas.maxActiveOAuthFlowsPerUser) {
+        const denied = new BridgeError('QUOTA_EXCEEDED',
+          'Too many active OAuth flows for this tenant. Try again later.', 429);
+        denied.metric = 'oauth_flows'; denied.retryAfterMs = 60_000;
+        throw denied;
+      }
+    }
     if (config.foundation?.mode === 'product' && principal.tenantId && config.foundation.vault) {
       const state = getState(principal, serverId);
       void state;
@@ -2055,6 +2206,17 @@ function createGateway(userConfig = {}) {
       const protocolVersion=SUPPORTED_PROTOCOL_VERSIONS.includes(requested)?requested:config.protocolVersion;
       let id;
       if (config.foundation?.identity && principal.tenantId) {
+        const profile = await tenancy.profileFor(principal.tenantId);
+        const [sessionsTenant, sessionsUser] = await Promise.all([
+          tenancy.countGatewaySessions(principal.tenantId),
+          tenancy.countGatewaySessions(principal.tenantId, principal.userId)]);
+        if (sessionsTenant >= profile.quotas.maxGatewaySessionsPerTenant ||
+            sessionsUser >= profile.quotas.maxGatewaySessionsPerUser) {
+          const denied = new BridgeError('QUOTA_EXCEEDED',
+            'Too many gateway sessions for this tenant.', 429);
+          denied.metric = 'requests'; denied.retryAfterMs = 60_000;
+          throw denied;
+        }
         id=(await config.foundation.identity.createGatewaySession(principal,{protocolVersion,ttlMs:config.sessionTtlMs})).session_id;
       } else {
         id=crypto.randomBytes(32).toString('base64url'); const now=config.now();
@@ -2088,7 +2250,7 @@ function createGateway(userConfig = {}) {
       try { return {result:await executeMetaTool(principal,params.name,params.arguments||{},signal)}; }
       catch(error) {
         if(error?.type==='CLIENT_ABORTED') throw error;
-        return {result:{content:[{type:'text',text:redactSecrets(error.message||'Tool call failed',[config.token,...config.users.map(u=>u.token)]).slice(0,500)}],structuredContent:{error_type:error.type||'INTERNAL_ERROR',...(error.executionUnknown?{execution_unknown:true,execution_id:error.executionId}:{})},isError:true}};
+        return {result:{content:[{type:'text',text:redactSecrets(error.message||'Tool call failed',[config.token,...config.users.map(u=>u.token)]).slice(0,500)}],structuredContent:{error_type:error.type||'INTERNAL_ERROR',...(error.metric?{metric:error.metric}:{}),...(error.retryAfterMs?{retry_after_ms:error.retryAfterMs}:{}),...(error.executionUnknown?{execution_unknown:true,execution_id:error.executionId}:{})},isError:true}};
       }
     }
     if (method==='resources/list') {
@@ -2139,6 +2301,7 @@ function createGateway(userConfig = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) {
           throw new BridgeError('INVALID_ARGUMENTS', 'arguments must be an object when provided.');
         }
+        await consumeQuota(principal, { tool_calls: 1, cost_units: 5 });
         const response = await remoteRequest(session, {
           jsonrpc: '2.0',
           id: crypto.randomUUID(),
@@ -2189,14 +2352,17 @@ function createGateway(userConfig = {}) {
     const rawMessage = status >= 500 && !(error instanceof BridgeError) && !error?.type
       ? 'Internal server error.' : (error?.message || 'Internal server error.');
     const message = redactSecrets(rawMessage, [config.token]).slice(0, 500);
-    const headers = status === 401 ? { 'www-authenticate': wwwAuthenticate() } : {};
+    const headers = status === 401 ? { 'www-authenticate': wwwAuthenticate() }
+      : status === 429 && error?.retryAfterMs
+        ? { 'retry-after': String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))) } : {};
     sendJson(res, status, {
       jsonrpc: '2.0',
       id: id === undefined ? null : id,
       error: {
         code: type==='METHOD_NOT_FOUND' ? -32601 : type==='INVALID_JSON' ? -32700 : type==='INVALID_ARGUMENTS' ? -32602 : -32000,
         message,
-        data: { type },
+        data: { type, ...(error?.metric ? { metric: error.metric } : {}),
+          ...(error?.retryAfterMs ? { retry_after_ms: error.retryAfterMs } : {}) },
       },
     }, headers);
   }
@@ -2371,6 +2537,9 @@ function createGateway(userConfig = {}) {
           '/token/introspection', '/token/revocation', '/session/end'].includes(url.pathname) ||
          url.pathname.startsWith('/auth/'))) {
       try {
+        if (url.pathname === '/reg') {
+          checkRateLimit(`oauth-registration|${clientKey(req)}`, Math.min(config.rateLimitMax, 10));
+        }
         checkRateLimit(`oauth-provider|${clientKey(req)}`, Math.max(config.rateLimitMax, 300));
         await oauthReady();
         return embeddedAuthServer.callback(req, res);
@@ -2425,6 +2594,8 @@ are stored encrypted and are never shared with other users.</p>
           if (!(principal.scopes || []).includes('mcp:call')) {
             throw new BridgeError('FORBIDDEN', 'mcp:call scope is required.', 403);
           }
+          await consumeQuota(principal, { oauth_flows: 1, cost_units: 5 },
+            { serverId: String(form.server_id || '') || null });
           const browserBinding = crypto.randomBytes(32).toString('base64url');
           const started = await vault.startFlow(principal, String(form.server_id || ''),
             { browserBinding });
@@ -2439,8 +2610,11 @@ are stored encrypted and are never shared with other users.</p>
             state: url.searchParams.get('state'), code: url.searchParams.get('code'),
             iss: url.searchParams.get('iss'),
             browserBinding: cookies.mcp_bridge_upstream_flow || null });
-          const state = [...registries.values()].flatMap((r) => [...r.values()])
-            .find((entry) => entry.definition.id === result.server_id);
+          // Tenant/user-scoped registry only: never search other
+          // tenants' registries for a colliding server ID.
+          const registry = registries.get(
+            `tenant:${result.tenant_id}:user:${result.user_id}`);
+          const state = registry?.get(result.server_id);
           if (state) { state.connected = false; state.upstream.sessionId = null; state.catalog = null; }
           res.writeHead(200, { ...OAUTH_PAGE_HEADERS,
             'set-cookie': `mcp_bridge_upstream_flow=; HttpOnly; SameSite=Lax; Path=/oauth/upstream; Max-Age=0${secureCookie ? '; Secure' : ''}` });
@@ -2503,6 +2677,7 @@ account. You can close this tab.</p></body></html>`);
         if (req.method === 'POST' && decideMatch) {
           approvalHttp.assertSameOrigin(req);
           const actor = await approvals.validateWebSession(cookie, req.headers['x-csrf-token'] || '');
+          await consumeQuota(actor, { requests: 1, cost_units: 1 });
           const approvalId = decodeURIComponent(decideMatch[1]);
           const result = decideMatch[2] === 'decide'
             ? await approvals.decideApproval(actor, approvalId,
@@ -2527,7 +2702,7 @@ account. You can close this tab.</p></body></html>`);
     const isAdminApi = url.pathname.startsWith('/api/v1/');
     if (!((req.method === 'POST' && ['/mcp','/oauth/start','/oauth/callback'].includes(url.pathname)) ||
           (req.method === 'DELETE' && url.pathname === '/mcp') ||
-          (isAdminApi && ['GET','POST','PATCH','DELETE'].includes(req.method)))) {
+          (isAdminApi && ['GET','POST','PUT','PATCH','DELETE'].includes(req.method)))) {
       return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Use POST /mcp or GET /health.', 404));
     }
 
@@ -2541,8 +2716,23 @@ account. You can close this tab.</p></body></html>`);
       checkRateLimit(`ip|${clientKey(req)}`);
       const principal = await principalFor(req);
       checkRateLimit(`principal|${clientKey(req)}|${principal.id}`);
+      await consumeQuota(principal, { requests: 1, cost_units: 1 });
       releaseConcurrency = acquireConcurrency(req, principal);
-      const hasBody = ['POST','PATCH'].includes(req.method) || (isAdminApi && req.method==='DELETE' && Number(req.headers['content-length']||0)>0);
+      if (principal.tenantId) {
+        const profile = await tenancy.profileFor(principal.tenantId);
+        let releaseTenant;
+        try {
+          releaseTenant = tenancy.acquireBulkhead(
+            `http-tenant:${principal.tenantId}`, profile.quotas.concurrency.tenant);
+        } catch (error) {
+          const denied = new BridgeError('QUOTA_EXCEEDED', error.message, 429);
+          denied.metric = 'concurrency'; denied.retryAfterMs = error.retryAfterMs;
+          throw denied;
+        }
+        const releaseClient = releaseConcurrency;
+        releaseConcurrency = () => { releaseTenant(); releaseClient(); };
+      }
+      const hasBody = ['POST','PUT','PATCH'].includes(req.method) || (isAdminApi && req.method==='DELETE' && Number(req.headers['content-length']||0)>0);
       const contentType = req.headers['content-type'] || (hasBody ? '' : 'application/json');
       if (!/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
         throw new BridgeError('INVALID_ARGUMENTS', 'Content-Type must be application/json.', 415);
@@ -2553,7 +2743,8 @@ account. You can close this tab.</p></body></html>`);
       }
       if (isAdminApi) {
         try {
-          const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams, { store: config.foundation?.oauthStore, vault: config.foundation?.vault });
+          const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams, { store: config.foundation?.oauthStore, vault: config.foundation?.vault,
+            tenancy, audit: config.foundation?.audit });
           return sendJson(res, admin.status, admin.body);
         } catch (error) {
           const status = error?.status || 500;
@@ -2625,6 +2816,7 @@ account. You can close this tab.</p></body></html>`);
     cleanup,
     ready: oauthReady,
     oauth: { externalVerifier, embeddedAuthServer },
+    tenancy,
     // Exposed for resource-lifecycle tests (listener/timer accounting).
     internals: { readRemoteBody, readBody },
   };
@@ -2645,5 +2837,8 @@ module.exports = {
   normalizeUsers,
   normalizeServers,
   normalizePolicy,
+  normalizeQuotas,
+  normalizeEgressProfile,
+  assertEgressAllowed,
   SUPPORTED_PROTOCOL_VERSIONS,
 };

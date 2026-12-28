@@ -1,1 +1,67 @@
-{"policy":{"allowDynamicServers":false,"writePolicy":"require_approval"},"servers":[{"description":"Remote documentation MCP server","endpoint":"https://example.com/mcp","headersEnv":{"authorization":"DOCS_MCP_AUTHORIZATION"},"id":"docs","maxConcurrent":5,"name":"Documentation","timeoutMs":30000},{"endpoint":"https://mcp.example.com/mcp","id":"oauth-example","name":"OAuth MCP server","oauth":{"clientId":"your-client-id","clientSecretEnv":"OAUTH_CLIENT_SECRET","issuer":"https://auth.example.com","redirectUri":"https://your-gateway.example.com/oauth/callback","resource":"https://mcp.example.com/mcp","scopes":["mcp"]}}],"users":[{"id":"alice","policy":{"writePolicy":"require_approval"},"token":"replace-with-at-least-24-random-characters"},{"id":"readonly","policy":{"allowServers":["docs"],"readOnly":true},"token":"replace-with-a-different-long-random-token"}]}
+{
+  "policy": {
+    "allowDynamicServers": false,
+    "writePolicy": "require_approval"
+  },
+  "servers": [
+    {
+      "description": "Remote documentation MCP server",
+      "endpoint": "https://example.com/mcp",
+      "headersEnv": {
+        "authorization": "DOCS_MCP_AUTHORIZATION"
+      },
+      "id": "docs",
+      "maxConcurrent": 5,
+      "name": "Documentation",
+      "timeoutMs": 30000
+    },
+    {
+      "endpoint": "https://mcp.example.com/mcp",
+      "id": "oauth-example",
+      "name": "OAuth MCP server",
+      "oauth": {
+        "clientId": "your-client-id",
+        "clientSecretEnv": "OAUTH_CLIENT_SECRET",
+        "issuer": "https://auth.example.com",
+        "redirectUri": "https://your-gateway.example.com/oauth/callback",
+        "resource": "https://mcp.example.com/mcp",
+        "scopes": [
+          "mcp"
+        ]
+      }
+    }
+  ],
+  "users": [
+    {
+      "id": "alice",
+      "policy": {
+        "writePolicy": "require_approval"
+      },
+      "token": "replace-with-at-least-24-random-characters"
+    },
+    {
+      "id": "readonly",
+      "policy": {
+        "allowServers": [
+          "docs"
+        ],
+        "readOnly": true
+      },
+      "token": "replace-with-a-different-long-random-token"
+    }
+  ],
+  "egress": {
+    "profile": "public-https",
+    "allowedPorts": [
+      443
+    ],
+    "dynamicAllowedOrigins": []
+  },
+  "quotas": {
+    "tenant": {
+      "requests": 5000,
+      "tool_calls": 2000
+    },
+    "maxSearchFanoutServers": 50
+  }
+}

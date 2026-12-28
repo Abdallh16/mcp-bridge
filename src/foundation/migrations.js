@@ -504,6 +504,87 @@ CREATE INDEX upstream_oauth_flows_expiry_idx ON upstream_oauth_flows (expires_at
   WHERE consumed_at IS NULL;
 `,
   },
+  {
+    version: 5,
+    name: 'tenancy_quotas_egress_jobs_audit_checkpoints',
+    sql: `
+-- Stage 5: multi-tenancy hardening. Durable quota counters, per-tenant
+-- quota/egress profiles, tenant-scoped background jobs, richer audit
+-- checkpoints. Row-level security is deliberately NOT enabled here: the
+-- application still connects as one owner role and runs system work
+-- (global audit chain, job claiming, bootstrap) that has no single
+-- tenant context, so RLS without separate DB roles and a per-transaction
+-- tenant setting would be cosmetic or break system paths. Tenant
+-- isolation remains structural (tenant_id on every row, composite keys,
+-- tenant-prefixed scope/cache keys, scoped repository queries) until
+-- Stage 6/8 introduces role separation; see docs/TENANCY.md.
+CREATE TABLE tenant_quotas (
+  tenant_id UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE RESTRICT,
+  profile JSONB NOT NULL CHECK (jsonb_typeof(profile) = 'object'),
+  updated_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  FOREIGN KEY (tenant_id, updated_by)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT
+);
+CREATE TABLE tenant_egress_profiles (
+  tenant_id UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE RESTRICT,
+  profile JSONB NOT NULL CHECK (jsonb_typeof(profile) = 'object'),
+  updated_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  FOREIGN KEY (tenant_id, updated_by)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT
+);
+-- Fixed-window counters. scope_key is tenant-prefixed by construction
+-- (tenant:<uuid>, user:<tenant>:<user>, server:<tenant>:<server>); the
+-- tenant_id column is a redundant FK-checked copy for scoped cleanup
+-- and usage queries. Amounts only ever increase inside a window via
+-- conditional upserts, so concurrent replicas cannot race past a limit.
+CREATE TABLE quota_counters (
+  scope_key TEXT NOT NULL CHECK (char_length(scope_key) BETWEEN 1 AND 256),
+  tenant_id UUID REFERENCES organizations(id) ON DELETE RESTRICT,
+  metric TEXT NOT NULL CHECK (metric IN ('requests','tool_calls',
+    'catalog_refreshes','search_fanout','approvals','oauth_flows',
+    'dynamic_servers','response_bytes','cost_units')),
+  window_start TIMESTAMPTZ NOT NULL,
+  amount BIGINT NOT NULL DEFAULT 0 CHECK (amount >= 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (scope_key, metric, window_start)
+);
+CREATE INDEX quota_counters_tenant_window_idx
+  ON quota_counters (tenant_id, window_start);
+CREATE INDEX quota_counters_window_idx ON quota_counters (window_start);
+CREATE TABLE background_jobs (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_.-]{1,63}$'),
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','running','succeeded','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 20),
+  run_after TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_at TIMESTAMPTZ,
+  last_error TEXT CHECK (last_error IS NULL OR char_length(last_error) <= 128),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at TIMESTAMPTZ,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, id)
+);
+CREATE INDEX background_jobs_due_idx
+  ON background_jobs (status, run_after) WHERE status = 'pending';
+CREATE INDEX background_jobs_tenant_idx
+  ON background_jobs (tenant_id, status, created_at DESC);
+-- Audit checkpoints gain the verified range so an exported checkpoint
+-- proves exactly which prefix of the chain was verified and signed.
+ALTER TABLE audit_checkpoints
+  ADD COLUMN first_sequence BIGINT,
+  ADD COLUMN event_count BIGINT CHECK (event_count IS NULL OR event_count >= 0),
+  ADD COLUMN key_id TEXT CHECK (key_id IS NULL OR char_length(key_id) <= 64);
+`,
+  },
 ];
 for (const migration of MIGRATIONS) migration.checksum = sha256Hex(migration.sql.trim());
 const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
