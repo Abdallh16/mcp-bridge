@@ -1,8 +1,9 @@
 # Foundation stage: PostgreSQL, secrets and audit
 
-This stage adds the durable foundation for product mode without replacing the
-existing MCP data plane yet. Identity/organizations/roles, approval workflow,
-gateway OAuth/OIDC, quotas and horizontal scaling are later stages.
+This stage adds the durable foundation for product mode. Identity/
+organizations/roles/API tokens landed in the next stage (see
+[`IDENTITY.md`](IDENTITY.md)); approval workflow, gateway OAuth/OIDC, quotas
+and horizontal scaling are later stages.
 
 ## Modes
 
@@ -11,9 +12,9 @@ gateway OAuth/OIDC, quotas and horizontal scaling are later stages.
   compatibility path, not the commercial multi-tenant target.
 - `product`: PostgreSQL is mandatory and is the system of record for the
   foundation tables. A master keyring outside the database is mandatory.
-  Existing JSON/env gateway configuration still supplies the current data-plane
-  users/servers until the identity stage migrates them; do not describe this
-  stage as complete multi-tenancy.
+  JSON/env configuration still supplies configured upstream servers; gateway
+  users authenticate with database API tokens (identity stage). Do not
+  describe this as complete multi-tenancy.
 
 Redis is not required in either mode at this stage.
 
@@ -137,12 +138,12 @@ TLS, failover or backup behavior.
 
 ## Limits of this stage
 
-- Existing gateway users/servers/sessions/catalogs/upstream OAuth tokens are
-  not yet migrated into PostgreSQL.
+- Configured servers/catalogs/upstream OAuth tokens are not yet migrated into
+  PostgreSQL (identity, tokens, gateway sessions and grants are).
 - `confirm_write` and upstream `readOnlyHint` behavior are unchanged until the
   approval/classification stage; do not market this stage as production-ready
   multi-tenant software.
 - Audit writes for upstream telemetry are asynchronous from the request path;
   security-critical transactional audit arrives with identity/approval stages.
-- No Redis, quotas, gateway OAuth/OIDC, admin API/CLI or horizontal-scaling
-  claim is made here.
+- No Redis, quotas, gateway OAuth/OIDC or horizontal-scaling claim is made
+  here. The minimum admin API/CLI arrived with the identity stage.

@@ -9,8 +9,9 @@ const net = require('node:net');
 const tls = require('node:tls');
 const { PassThrough } = require('node:stream');
 const { foundationConfigFromEnv } = require('./foundation');
+const { handleAdminApi } = require('./identity/admin-api');
 
-const VERSION = '2.1.0-foundation.1';
+const VERSION = '2.2.0-identity.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -123,10 +124,12 @@ function loadFileConfig(env) {
 
 function configFromEnv(env = process.env) {
   const production = env.NODE_ENV === 'production';
+  const foundation = foundationConfigFromEnv(env);
+  const productMode = foundation.mode === 'product';
   const token = env.MCP_BRIDGE_TOKEN || '';
   const allowUnauthenticated = parseBoolean(env.MCP_BRIDGE_ALLOW_UNAUTHENTICATED, false);
 
-  if (production && !token && !allowUnauthenticated && !env.MCP_BRIDGE_USERS_JSON && !env.MCP_BRIDGE_CONFIG && !env.MCP_BRIDGE_CONFIG_JSON) {
+  if (production && !productMode && !token && !allowUnauthenticated && !env.MCP_BRIDGE_USERS_JSON && !env.MCP_BRIDGE_CONFIG && !env.MCP_BRIDGE_CONFIG_JSON) {
     throw new Error(
       'MCP_BRIDGE_TOKEN is required in production. Set a long random token, ' +
       'or explicitly set MCP_BRIDGE_ALLOW_UNAUTHENTICATED=true for a private deployment.'
@@ -143,7 +146,7 @@ function configFromEnv(env = process.env) {
   const fileConfig = loadFileConfig(env);
   const users = normalizeUsers(parseJsonConfig(env.MCP_BRIDGE_USERS_JSON,'MCP_BRIDGE_USERS_JSON') ?? fileConfig.users);
   const servers = normalizeServers(fileConfig.servers, env);
-  if (production && !token && users.length===0 && !allowUnauthenticated) throw new Error('MCP_BRIDGE_TOKEN or configured users are required in production.');
+  if (production && !productMode && !token && users.length===0 && !allowUnauthenticated) throw new Error('MCP_BRIDGE_TOKEN or configured users are required in production.');
   return {
     users, servers,
     policy: normalizePolicy(fileConfig.policy || {}, 'policy'),
@@ -178,7 +181,7 @@ function configFromEnv(env = process.env) {
     cleanupIntervalMs: parsePositiveInt(env.MCP_BRIDGE_CLEANUP_INTERVAL_MS, 60_000, 3_600_000),
     protocolVersion,
     httpsProxy: env.MCP_BRIDGE_HTTPS_PROXY || '',
-    foundation: foundationConfigFromEnv(env),
+    foundation,
   };
 }
 
@@ -622,11 +625,10 @@ function createGateway(userConfig = {}) {
   const cleanupTimer = setInterval(cleanup, config.cleanupIntervalMs);
   cleanupTimer.unref?.();
 
-  function principalFor(req) {
+  function legacyPrincipalFor(req) {
     const header = req.headers.authorization || '';
     const match = /^Bearer[ \t]+([^\s]+)$/i.exec(header);
     if (match && match[1].length <= 4096) {
-      // Check every configured token without early exit on match position.
       let found = null;
       for (const user of config.users) if (timingSafeEqual(match[1], user.token)) found = user;
       if (found) return { id: found.id, authenticated: true, policy: found.policy };
@@ -636,6 +638,26 @@ function createGateway(userConfig = {}) {
     }
     if (!config.token && config.users.length === 0) return { id: 'unauthenticated', authenticated: false, policy: config.policy };
     throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
+  }
+  async function principalFor(req) {
+    const identity = config.foundation?.identity;
+    if (config.foundation?.mode === 'product' && identity) {
+      const header = req.headers.authorization || '';
+      const match = /^Bearer[ \t]+([^\s]+)$/i.exec(header);
+      if (!match || match[1].length > 4096) throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
+      try { return await identity.authenticate(match[1]); }
+      catch (error) {
+        if (error?.status === 401) throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
+        throw error;
+      }
+    }
+    return legacyPrincipalFor(req);
+  }
+  function requireScope(principal, scopes) {
+    if (!principal.tenantId) return; // legacy principals are governed by static policy only
+    if (!scopes.some((scope) => (principal.scopes || []).includes(scope))) {
+      throw new BridgeError('FORBIDDEN', 'API token scope does not allow this operation.', 403);
+    }
   }
 
   function clientKey(req) {
@@ -1308,7 +1330,9 @@ function createGateway(userConfig = {}) {
     if (!config.auditEnabled) return;
     const safe = {
       ts: new Date(config.now()).toISOString(), event: event.event,
-      principal: event.principal || null, server: event.server || null,
+      principal: event.principal || null, tenant_id: event.tenantId || null,
+      user_id: event.userId || null, token_id: event.tokenId || null, role: event.role || null,
+      server: event.server || null,
       tool: event.tool || null, outcome: event.outcome || null,
       duration_ms: event.durationMs ?? null, response_bytes: event.responseBytes ?? null,
       error_type: event.errorType || null,
@@ -1320,10 +1344,11 @@ function createGateway(userConfig = {}) {
     } catch { /* local audit sink must never break or leak into the request path */ }
     if (config.foundation?.audit) {
       config.foundation.audit.append({
-        actorType: 'principal', actorId: safe.principal, eventType: safe.event,
+        tenantId: safe.tenant_id, actorType: safe.user_id ? 'user' : 'principal',
+        actorId: safe.user_id || safe.principal, eventType: safe.event,
         resourceType: safe.server ? 'mcp_server' : null, resourceId: safe.server,
         outcome: safe.outcome === 'error' ? 'error' : 'ok',
-        details: { tool: safe.tool, duration_ms: safe.duration_ms, response_bytes: safe.response_bytes, error_type: safe.error_type },
+        details: { tool: safe.tool, token_id: safe.token_id, role: safe.role, duration_ms: safe.duration_ms, response_bytes: safe.response_bytes, error_type: safe.error_type },
       }).catch(() => config.foundation.logger?.error('durable_audit_failed', { event_type: safe.event }));
     }
   }
@@ -1344,10 +1369,29 @@ function createGateway(userConfig = {}) {
       allowDynamicServers: a.allowDynamicServers && (definition ? true : true),
     };
   }
+  function grantFor(principal, definition) {
+    if (!principal.tenantId) return null;
+    if (definition.dynamic) return { server_id: definition.id, allowed_tools: null, denied_tools: [], write_policy: 'confirm' };
+    const grants = principal.grants || [];
+    // Most specific wins: exact user > exact role > wildcard user > wildcard role.
+    const rank = (g) => (g.server_id === definition.id ? 0 : g.server_id === '*' ? 2 : 99) + (g.subject_type === 'user' ? 0 : 1);
+    return grants.filter((g) => rank(g) < 99).sort((a, b) => rank(a) - rank(b))[0] || null;
+  }
   function assertServerAllowed(principal, definition) {
     const policy = effectivePolicy(principal, definition);
     if (!allowedByList(policy.allowServers, definition.id) || deniedByList(policy.denyServers, definition.id)) {
       throw new BridgeError('POLICY_DENIED', 'This MCP server is not allowed for this user.', 403);
+    }
+    if (principal.tenantId) {
+      if (Array.isArray(principal.serverRestrictions) && !principal.serverRestrictions.includes(definition.id)) {
+        throw new BridgeError('POLICY_DENIED', 'This MCP server is outside the API token restrictions.', 403);
+      }
+      const grant = grantFor(principal, definition);
+      if (!grant) throw new BridgeError('POLICY_DENIED', 'No server grant allows this MCP server for this user.', 403);
+      policy.grant = grant;
+      if (grant.write_policy) {
+        policy.writePolicy = ['deny','confirm','allow'].find(v => policy.writePolicy === v || grant.write_policy === v) || 'confirm';
+      }
     }
     return policy;
   }
@@ -1358,7 +1402,16 @@ function createGateway(userConfig = {}) {
     if ((!allowedByList(policy.allowTools, key) && !allowedByList(policy.allowTools, tool.name)) || deniedByList(policy.denyTools, key) || deniedByList(policy.denyTools, tool.name)) {
       throw new BridgeError('POLICY_DENIED', 'This MCP tool is not allowed for this user.', 403);
     }
+    const grant = policy.grant;
+    if (grant && ((!allowedByList(grant.allowed_tools, key) && !allowedByList(grant.allowed_tools, tool.name)) ||
+        deniedByList(grant.denied_tools, key) || deniedByList(grant.denied_tools, tool.name))) {
+      throw new BridgeError('POLICY_DENIED', 'This MCP tool is not allowed by the server grant.', 403);
+    }
     const readOnly = tool.annotations?.readOnlyHint === true;
+    if (principal.tenantId) {
+      if (readOnly) requireScope(principal, ['mcp:read', 'mcp:call']);
+      else { requireScope(principal, ['mcp:call']); requireScope(principal, ['mcp:write:request']); }
+    }
     if (!readOnly) {
       if (policy.readOnly || policy.writePolicy === 'deny') throw new BridgeError('POLICY_DENIED', 'Write-capable or unclassified MCP tools are blocked by policy.', 403);
       if (policy.writePolicy === 'confirm' && args.confirm_write !== true) {
@@ -1467,11 +1520,11 @@ function createGateway(userConfig = {}) {
       state.upstream.sessionId = response.sessionId;
       state.lastUsedAt = new Date(config.now()).toISOString(); state.lastErrorType = null;
       const result = unwrapRemote(response.data);
-      audit({ event: 'upstream_request', principal: principal.id, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'ok', durationMs: Date.now()-started, responseBytes: Buffer.byteLength(JSON.stringify(result ?? null)) });
+      audit({ event: 'upstream_request', principal: principal.id, tenantId: principal.tenantId, userId: principal.userId, tokenId: principal.tokenId, role: principal.role, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'ok', durationMs: Date.now()-started, responseBytes: Buffer.byteLength(JSON.stringify(result ?? null)) });
       return result;
     } catch (error) {
       state.lastErrorType = error?.type || 'INTERNAL_ERROR';
-      audit({ event: 'upstream_request', principal: principal.id, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'error', durationMs: Date.now()-started, errorType: state.lastErrorType });
+      audit({ event: 'upstream_request', principal: principal.id, tenantId: principal.tenantId, userId: principal.userId, tokenId: principal.tokenId, role: principal.role, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'error', durationMs: Date.now()-started, errorType: state.lastErrorType });
       throw error;
     } finally { state.active = Math.max(0, state.active - 1); }
   }
@@ -1563,6 +1616,9 @@ function createGateway(userConfig = {}) {
   }
   async function executeMetaTool(principal, name, args, signal) {
     if (!args || typeof args!=='object' || Array.isArray(args)) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object.');
+    if (['list_servers','search_tools','describe_tool','list_resources','read_resource','list_prompts','get_prompt'].includes(name)) requireScope(principal, ['mcp:read', 'mcp:call']);
+    if (['call_tool','manage_server'].includes(name)) requireScope(principal, ['mcp:call']);
+    if (name === 'add_dynamic_server') requireScope(principal, ['admin:servers']);
     const limit = Math.min(Math.max(Number.parseInt(args.limit,10)||config.maxSearchResults,1), config.maxSearchResults, 100);
     if (name === 'list_servers') {
       const states=[...registryFor(principal).values()];
@@ -1575,7 +1631,7 @@ function createGateway(userConfig = {}) {
       const registry=registryFor(principal);
       if (registry.has(definition.id)) throw new BridgeError('INVALID_ARGUMENTS','server_id already exists.');
       if (registry.size>=200) throw new BridgeError('SESSION_LIMIT','Too many MCP servers for this user.',429);
-      const state=newServerState(definition,true); registry.set(definition.id,state);
+      definition.dynamic=true; const state=newServerState(definition,true); registry.set(definition.id,state);
       await ensureCatalog(principal,state,signal,true);
       return toolResult({ server: publicServer(principal,state) });
     }
@@ -1659,13 +1715,25 @@ function createGateway(userConfig = {}) {
     if (method==='initialize') {
       const requested=params.protocolVersion;
       const protocolVersion=SUPPORTED_PROTOCOL_VERSIONS.includes(requested)?requested:config.protocolVersion;
-      const id=crypto.randomBytes(32).toString('base64url'); const now=config.now();
-      clientSessions.set(id,{id,ownerId:principal.id,protocolVersion,initialized:false,createdAt:now,expiresAt:now+config.sessionTtlMs,clientInfo:capStoredJson(params.clientInfo)});
+      let id;
+      if (config.foundation?.identity && principal.tenantId) {
+        id=(await config.foundation.identity.createGatewaySession(principal,{protocolVersion,ttlMs:config.sessionTtlMs})).session_id;
+      } else {
+        id=crypto.randomBytes(32).toString('base64url'); const now=config.now();
+        clientSessions.set(id,{id,ownerId:principal.id,protocolVersion,initialized:false,createdAt:now,expiresAt:now+config.sessionTtlMs,clientInfo:capStoredJson(params.clientInfo)});
+      }
       return { result:{protocolVersion,capabilities:{tools:{listChanged:false},resources:{},prompts:{}},serverInfo:{name:'mcp-bridge',version:VERSION},instructions:'Use list_servers and search_tools first; describe_tool before call_tool. Write tools may require confirmation.'}, headers:{'mcp-session-id':id} };
     }
     const sessionId=req.headers['mcp-session-id'];
     let session=null;
-    if (sessionId) {
+    if (config.foundation?.identity && principal.tenantId) {
+      // Product mode is stateful: a durable, revocable gateway session is mandatory.
+      if (!sessionId) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
+      try { session=await config.foundation.identity.validateGatewaySession(principal,sessionId,{ttlMs:config.sessionTtlMs}); }
+      catch (error) { throw new BridgeError(error.type||'UNKNOWN_SESSION', error.message, error.status||404); }
+      const version=req.headers['mcp-protocol-version'];
+      if(version&&session.protocol_version&&version!==session.protocol_version) throw new BridgeError('INVALID_ARGUMENTS','MCP protocol version does not match the session.',400);
+    } else if (sessionId) {
       session=clientSessions.get(sessionId);
       if(!session||session.ownerId!==principal.id||session.expiresAt<=config.now()) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
       const version=req.headers['mcp-protocol-version'];
@@ -1698,7 +1766,9 @@ function createGateway(userConfig = {}) {
   }
 
   async function handleMethod(method, params, principal, req, signal) {
-    if (method==='connect_mcp' && (config.users.length||config.servers.length) && !effectivePolicy(principal).allowDynamicServers) throw new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403);
+    if (method==='connect_mcp' && principal.tenantId) requireScope(principal, ['admin:servers']);
+    if (method==='connect_mcp' && (principal.tenantId || config.users.length || config.servers.length) && !effectivePolicy(principal).allowDynamicServers) throw new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403);
+    if (method==='call_mcp_tool') { requireScope(principal, ['mcp:call']); requireScope(principal, ['mcp:write:request']); }
     if (method==='call_mcp_tool' && effectivePolicy(principal).readOnly) throw new BridgeError('POLICY_DENIED','Legacy tool calls are blocked in read-only mode because tool annotations are unavailable.',403);
     switch (method) {
       case 'connect_mcp':
@@ -1890,13 +1960,16 @@ function createGateway(userConfig = {}) {
         service: 'mcp-bridge',
         version: VERSION,
         mode: config.foundation?.mode || 'legacy',
-        auth_required: Boolean(config.token || config.users.length),
+        auth_required: Boolean(config.foundation?.mode === 'product' || config.token || config.users.length),
       });
     }
     if (req.method === 'GET' && url.pathname === '/mcp') {
       return sendJson(res,405,{jsonrpc:'2.0',id:null,error:{code:-32000,message:'Server-initiated SSE streams are not offered; use POST /mcp.',data:{type:'METHOD_NOT_ALLOWED'}}},{allow:'POST, DELETE'});
     }
-    if (!((req.method === 'POST' && ['/mcp','/oauth/start','/oauth/callback'].includes(url.pathname)) || (req.method === 'DELETE' && url.pathname === '/mcp'))) {
+    const isAdminApi = url.pathname.startsWith('/api/v1/');
+    if (!((req.method === 'POST' && ['/mcp','/oauth/start','/oauth/callback'].includes(url.pathname)) ||
+          (req.method === 'DELETE' && url.pathname === '/mcp') ||
+          (isAdminApi && ['GET','POST','PATCH','DELETE'].includes(req.method)))) {
       return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Use POST /mcp or GET /health.', 404));
     }
 
@@ -1908,14 +1981,29 @@ function createGateway(userConfig = {}) {
     });
     try {
       checkRateLimit(`ip|${clientKey(req)}`);
-      const principal = principalFor(req);
+      const principal = await principalFor(req);
       checkRateLimit(`principal|${clientKey(req)}|${principal.id}`);
       releaseConcurrency = acquireConcurrency(req, principal);
-      const contentType = req.headers['content-type'] || (req.method==='DELETE'?'application/json':'');
+      const hasBody = ['POST','PATCH'].includes(req.method) || (isAdminApi && req.method==='DELETE' && Number(req.headers['content-length']||0)>0);
+      const contentType = req.headers['content-type'] || (hasBody ? '' : 'application/json');
       if (!/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
         throw new BridgeError('INVALID_ARGUMENTS', 'Content-Type must be application/json.', 415);
       }
-      const body = req.method==='DELETE' ? {} : await readBody(req, abortController.signal);
+      const body = hasBody ? await readBody(req, abortController.signal) : {};
+      if (principal.mustRotate && !isAdminApi) {
+        throw new BridgeError('TOKEN_ROTATION_REQUIRED', 'This imported token must be rotated via the admin API before further use.', 403);
+      }
+      if (isAdminApi) {
+        try {
+          const admin = await handleAdminApi(config.foundation?.identity, principal, req.method, url.pathname, body, url.searchParams);
+          return sendJson(res, admin.status, admin.body);
+        } catch (error) {
+          const status = error?.status || 500;
+          return sendJson(res, status, { error: { type: error?.type || error?.code || 'INTERNAL_ERROR',
+            message: status >= 500 ? 'Internal server error.' : redactSecrets(error.message || 'Request failed.', [config.token]).slice(0,500) } },
+            status === 401 ? { 'www-authenticate': 'Bearer' } : {});
+        }
+      }
       rpcId = body.id === undefined ? null : body.id;
       if (body.jsonrpc !== undefined && body.jsonrpc !== '2.0') {
         throw new BridgeError('INVALID_ARGUMENTS', 'jsonrpc must be "2.0" when provided.');
@@ -1928,12 +2016,19 @@ function createGateway(userConfig = {}) {
         throw new BridgeError('INVALID_ARGUMENTS', 'params must be an object when provided.');
       }
       if (req.method === 'DELETE') {
-        const sessionId=req.headers['mcp-session-id']; const session=sessionId&&clientSessions.get(sessionId);
-        if(!session||session.ownerId!==principal.id) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
-        clientSessions.delete(sessionId); res.writeHead(204,{'cache-control':'no-store'}); return res.end();
+        const sessionId=req.headers['mcp-session-id'];
+        if (config.foundation?.identity && principal.tenantId) {
+          try { await config.foundation.identity.revokeGatewaySession(principal, sessionId); }
+          catch (error) { throw new BridgeError(error.type||'UNKNOWN_SESSION', error.message, error.status||404); }
+        } else {
+          const session=sessionId&&clientSessions.get(sessionId);
+          if(!session||session.ownerId!==principal.id) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
+          clientSessions.delete(sessionId);
+        }
+        res.writeHead(204,{'cache-control':'no-store'}); return res.end();
       }
-      if (url.pathname === '/oauth/start') return sendJson(res,200,await startOAuth(principal,params.server_id,abortController.signal));
-      if (url.pathname === '/oauth/callback') return sendJson(res,200,await completeOAuth(principal,params,abortController.signal));
+      if (url.pathname === '/oauth/start') { requireScope(principal, ['mcp:call']); return sendJson(res,200,await startOAuth(principal,params.server_id,abortController.signal)); }
+      if (url.pathname === '/oauth/callback') { requireScope(principal, ['mcp:call']); return sendJson(res,200,await completeOAuth(principal,params,abortController.signal)); }
       if (STANDARD_METHODS.has(body.method)) {
         const standard=await handleStandardMcp(body,principal,req,abortController.signal);
         if(standard.notification){res.writeHead(202,{'cache-control':'no-store'});return res.end();}

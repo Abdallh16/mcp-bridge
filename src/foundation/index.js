@@ -4,6 +4,7 @@ const { migrate, LATEST_SCHEMA_VERSION } = require('./migrations');
 const { loadKeyring, SecretCipher } = require('./secrets');
 const { FoundationRepository, AuditService } = require('./repositories');
 const { createLogger } = require('./logger');
+const { IdentityService } = require('../identity/service');
 
 function foundationConfigFromEnv(env = process.env) {
   const mode = (env.MCP_BRIDGE_MODE || (env.DATABASE_URL ? 'product' : 'legacy')).toLowerCase();
@@ -20,7 +21,7 @@ function foundationConfigFromEnv(env = process.env) {
 }
 async function createFoundation(config, { database = null, logger = createLogger() } = {}) {
   if (!config || config.mode === 'legacy') {
-    return { mode: 'legacy', database: null, repository: null, audit: null, logger,
+    return { mode: 'legacy', database: null, repository: null, audit: null, identity: null, logger,
       async readiness() { return { ok: true, mode: 'legacy', database: 'not_configured' }; },
       async close() {} };
   }
@@ -31,10 +32,11 @@ async function createFoundation(config, { database = null, logger = createLogger
     const repository = new FoundationRepository(db, cipher);
     const signingKey = config.keyring.keys.get(config.keyring.activeKeyId);
     const audit = new AuditService(db, { signingKey });
+    const identity = new IdentityService(db, audit);
     const health = await db.health();
     if (!health.ok) throw new Error(`Database schema version ${health.schemaVersion} does not match expected ${LATEST_SCHEMA_VERSION}. Run migrations.`);
     logger.info('foundation_ready', { mode: 'product', schema_version: health.schemaVersion });
-    return { mode: 'product', database: db, repository, audit, cipher, logger,
+    return { mode: 'product', database: db, repository, audit, identity, cipher, logger,
       async readiness() {
         try { const result = await db.health(); return { ok: result.ok, mode: 'product', database: result.ok ? 'ok' : 'schema_mismatch', schema_version: result.schemaVersion }; }
         catch { return { ok: false, mode: 'product', database: 'unavailable' }; }

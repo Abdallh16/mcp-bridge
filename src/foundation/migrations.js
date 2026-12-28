@@ -73,6 +73,102 @@ BEFORE UPDATE OR DELETE ON audit_checkpoints
 FOR EACH ROW EXECUTE FUNCTION reject_audit_mutation();
 `,
   },
+
+  {
+    version: 2,
+    name: 'identity_organizations_roles_tokens',
+    sql: `
+CREATE TABLE users (
+  id UUID PRIMARY KEY,
+  email TEXT CHECK (email IS NULL OR (char_length(email) BETWEEN 3 AND 320 AND email = lower(email) AND email LIKE '%@%')),
+  legacy_id TEXT CHECK (legacy_id IS NULL OR legacy_id ~ '^[A-Za-z0-9._-]{1,64}$'),
+  display_name TEXT NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 200),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  disabled_at TIMESTAMPTZ,
+  CHECK (email IS NOT NULL OR legacy_id IS NOT NULL),
+  CHECK ((status = 'disabled') = (disabled_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX users_email_unique_idx ON users (email) WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX users_legacy_id_unique_idx ON users (legacy_id) WHERE legacy_id IS NOT NULL;
+CREATE TABLE organization_memberships (
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  role TEXT NOT NULL CHECK (role IN ('owner','admin','member','readonly')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+  invited_by UUID REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  disabled_at TIMESTAMPTZ,
+  PRIMARY KEY (tenant_id, user_id),
+  CHECK ((status = 'disabled') = (disabled_at IS NOT NULL))
+);
+CREATE INDEX memberships_user_idx ON organization_memberships (user_id, status);
+CREATE TABLE api_tokens (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL,
+  user_id UUID NOT NULL,
+  name TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
+  token_prefix TEXT NOT NULL UNIQUE CHECK (char_length(token_prefix) BETWEEN 8 AND 64),
+  token_hash TEXT NOT NULL UNIQUE CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  scopes JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (
+    jsonb_typeof(scopes) = 'array' AND
+    scopes <@ '["mcp:read","mcp:call","mcp:write:request","admin:users","admin:tokens","admin:servers"]'::jsonb),
+  server_restrictions JSONB CHECK (server_restrictions IS NULL OR jsonb_typeof(server_restrictions) = 'array'),
+  force_rotation BOOLEAN NOT NULL DEFAULT false,
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ,
+  revoked_reason TEXT CHECK (revoked_reason IS NULL OR char_length(revoked_reason) <= 128),
+  created_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, id),
+  FOREIGN KEY (tenant_id, user_id) REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, created_by) REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT
+);
+CREATE INDEX api_tokens_tenant_user_idx ON api_tokens (tenant_id, user_id, revoked_at);
+CREATE TABLE gateway_sessions (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL,
+  user_id UUID NOT NULL,
+  api_token_id UUID NOT NULL,
+  session_hash TEXT NOT NULL UNIQUE CHECK (session_hash ~ '^[0-9a-f]{64}$'),
+  auth_method TEXT NOT NULL DEFAULT 'api_token' CHECK (auth_method IN ('api_token')),
+  protocol_version TEXT CHECK (protocol_version IS NULL OR protocol_version ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  idle_expires_at TIMESTAMPTZ NOT NULL,
+  absolute_expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  revoked_reason TEXT CHECK (revoked_reason IS NULL OR char_length(revoked_reason) <= 128),
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, user_id) REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, api_token_id) REFERENCES api_tokens(tenant_id, id) ON DELETE RESTRICT,
+  CHECK (idle_expires_at <= absolute_expires_at)
+);
+CREATE INDEX gateway_sessions_tenant_user_idx ON gateway_sessions (tenant_id, user_id, revoked_at);
+CREATE INDEX gateway_sessions_token_idx ON gateway_sessions (tenant_id, api_token_id, revoked_at);
+CREATE TABLE server_grants (
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  server_id TEXT NOT NULL CHECK (server_id = '*' OR server_id ~ '^[A-Za-z0-9._-]{1,64}$'),
+  subject_type TEXT NOT NULL CHECK (subject_type IN ('user','role')),
+  subject_id TEXT NOT NULL CHECK (char_length(subject_id) BETWEEN 1 AND 128),
+  allowed_tools JSONB CHECK (allowed_tools IS NULL OR jsonb_typeof(allowed_tools) = 'array'),
+  denied_tools JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(denied_tools) = 'array'),
+  write_policy TEXT NOT NULL DEFAULT 'confirm' CHECK (write_policy IN ('allow','confirm','deny')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+  created_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, server_id, subject_type, subject_id),
+  FOREIGN KEY (tenant_id, created_by) REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  CHECK (subject_type <> 'role' OR subject_id IN ('owner','admin','member','readonly'))
+);
+CREATE INDEX server_grants_subject_idx ON server_grants (tenant_id, subject_type, subject_id, status);
+`,
+  },
 ];
 for (const migration of MIGRATIONS) migration.checksum = sha256Hex(migration.sql.trim());
 const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
