@@ -1,1 +1,1 @@
-{"name":"mcp-bridge","version":"0.1.0","private":true,"description":"Generic remote MCP gateway for ChatGPT","scripts":{"start":"node index.js"},"engines":{"node":">=20"}}
+{"description":"Self-hosted gateway that lets a ChatGPT plugin or agent connect to remote Streamable HTTP MCP servers","engines":{"node":">=20"},"license":"MIT","main":"index.js","name":"mcp-bridge","private":true,"scripts":{"check":"node --check index.js && node --check src/server.js && node --test","start":"node index.js","test":"node --test"},"version":"1.0.0"}
