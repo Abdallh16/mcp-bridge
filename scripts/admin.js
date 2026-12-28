@@ -32,7 +32,7 @@ function parseArgs(argv) {
   return { command, subcommand, flags };
 }
 const list = (value) => (value ? String(value).split(',').map((v) => v.trim()).filter(Boolean) : undefined);
-const usage = `Usage:
+const usage = `Usage: (unified CLI: node scripts/cli.js help — init/doctor/server/import/export/backup/restore)
   node scripts/admin.js bootstrap --slug acme --name "Acme" --email owner@acme.test [--display-name Name] [--expires-days 90]
   node scripts/admin.js org create --slug acme --name "Acme" --owner-email owner@acme.test
   node scripts/admin.js org list

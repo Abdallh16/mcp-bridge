@@ -68,7 +68,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 
 async function makeFoundation() {
   const database = new PGliteDatabase(await PGlite.create());
-  assert.deepEqual((await migrate(database)).newlyApplied, [1, 2, 3, 4, 5]);
+  assert.deepEqual((await migrate(database)).newlyApplied, [1, 2, 3, 4, 5, 6]);
   const keyring = { activeKeyId: 'test', keys: new Map([['test', crypto.randomBytes(32)]]) };
   const cipher = new SecretCipher(keyring);
   const audit = new AuditService(database, { signingKey: crypto.randomBytes(32) });

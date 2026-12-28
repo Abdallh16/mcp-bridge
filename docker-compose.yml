@@ -1,0 +1,63 @@
+# Self-hosted mcp-bridge: gateway + PostgreSQL (+ optional Redis profile).
+# No default secrets: every credential must be supplied by the operator.
+#   cp .env.example .env   # then fill POSTGRES_PASSWORD / MCP_BRIDGE_MASTER_KEY
+#   docker compose up -d postgres
+#   docker compose run --rm gateway node scripts/cli.js migrate
+#   docker compose run --rm gateway node scripts/cli.js bootstrap --slug acme --name Acme --email owner@acme.test
+#   docker compose up -d gateway
+# Terminate TLS at your reverse proxy and expose only the HTTPS URL.
+services:
+  postgres:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mcp_bridge}
+      POSTGRES_USER: ${POSTGRES_USER:-mcp_bridge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-mcp_bridge} -d $${POSTGRES_DB:-mcp_bridge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-bookworm
+    profiles: ["scaled"]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  gateway:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 10000
+      MCP_BRIDGE_MODE: product
+      MCP_BRIDGE_CONFIG: /app/mcp-bridge.config.json
+      DATABASE_URL: postgres://${POSTGRES_USER:-mcp_bridge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-mcp_bridge}
+      # 32-byte base64 master key. Back it up separately from the database;
+      # losing it makes encrypted secrets unrecoverable.
+      MCP_BRIDGE_MASTER_KEY: ${MCP_BRIDGE_MASTER_KEY:?set MCP_BRIDGE_MASTER_KEY in .env}
+      MCP_BRIDGE_PUBLIC_URL: ${MCP_BRIDGE_PUBLIC_URL:-}
+      MCP_BRIDGE_OAUTH_MODE: ${MCP_BRIDGE_OAUTH_MODE:-off}
+      MCP_BRIDGE_AUDIT_STDOUT: "true"
+      # Scaled profile (docker compose --profile scaled up):
+      # MCP_BRIDGE_SCALING_MODE: scaled
+      # MCP_BRIDGE_REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./mcp-bridge.config.json:/app/mcp-bridge.config.json:ro
+    ports:
+      # Bind to loopback by default; put your TLS reverse proxy in front.
+      - "127.0.0.1:${MCP_BRIDGE_HOST_PORT:-10000}:10000"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:

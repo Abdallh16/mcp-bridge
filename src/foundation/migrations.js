@@ -585,6 +585,34 @@ ALTER TABLE audit_checkpoints
   ADD COLUMN key_id TEXT CHECK (key_id IS NULL OR char_length(key_id) <= 64);
 `,
   },
+  {
+    version: 6,
+    name: 'admin_api_idempotency_keys',
+    sql: `
+-- Stage 7: Admin API idempotency. One row per (tenant, actor token, key)
+-- for mutating /api/v1 calls that carry an Idempotency-Key header. The
+-- stored response body is the exact JSON already returned to that actor;
+-- secret-issuing endpoints (token create/rotate, OAuth client creation,
+-- upstream credential creation, organization creation) refuse
+-- Idempotency-Key instead of persisting a plaintext secret for replay.
+CREATE TABLE admin_idempotency_keys (
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  actor_key TEXT NOT NULL CHECK (char_length(actor_key) BETWEEN 1 AND 256),
+  idempotency_key TEXT NOT NULL CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
+  method TEXT NOT NULL CHECK (method IN ('POST','PUT','PATCH','DELETE')),
+  path TEXT NOT NULL CHECK (char_length(path) BETWEEN 1 AND 512),
+  request_digest TEXT NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$'),
+  status TEXT NOT NULL DEFAULT 'in_progress' CHECK (status IN ('in_progress','completed')),
+  response_status INTEGER CHECK (response_status BETWEEN 100 AND 599),
+  response_body JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT now() + interval '24 hours',
+  PRIMARY KEY (tenant_id, actor_key, idempotency_key)
+);
+CREATE INDEX admin_idempotency_expiry_idx ON admin_idempotency_keys (expires_at);
+`,
+  },
 ];
 for (const migration of MIGRATIONS) migration.checksum = sha256Hex(migration.sql.trim());
 const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

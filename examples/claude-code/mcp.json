@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mcp-bridge": {
+      "type": "http",
+      "url": "https://gateway.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <redacted>"
+      }
+    }
+  }
+}

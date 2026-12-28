@@ -27,7 +27,7 @@ const { CircuitBreaker } = require('./scaling/resilience');
 const { createLogger } = require('./foundation/logger');
 const { AsyncLocalStorage } = require('node:async_hooks');
 
-const VERSION = '2.6.0-scaling.1';
+const VERSION = '2.7.0-dx.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -191,6 +191,10 @@ function configFromEnv(env = process.env) {
   if (production && !productMode && !token && users.length===0 && !allowUnauthenticated) throw new Error('MCP_BRIDGE_TOKEN or configured users are required in production.');
   return {
     users, servers,
+    // Raw (pre-normalization) server definitions keep headersEnv /
+    // clientSecretEnv references, which the Stage 7 export needs; the
+    // normalized copies have secrets already resolved into headers.
+    rawServers: Array.isArray(fileConfig.servers) ? fileConfig.servers : [],
     policy: normalizePolicy(fileConfig.policy || {}, 'policy'),
     catalogTtlMs: parsePositiveInt(env.MCP_BRIDGE_CATALOG_TTL_MS, 300000, 86400000),
     maxCatalogItems: parsePositiveInt(env.MCP_BRIDGE_MAX_CATALOG_ITEMS, 2000, 20000),
@@ -2873,7 +2877,7 @@ function createGateway(userConfig = {}) {
     if (pathname === '/mcp') return 'mcp';
     if (pathname.startsWith('/health')) return 'health';
     if (pathname === '/metrics') return 'metrics';
-    if (pathname.startsWith('/api/v1/')) return 'admin_api';
+    if (pathname.startsWith('/api/')) return 'admin_api';
     if (pathname.startsWith('/approvals')) return 'approvals';
     if (pathname.startsWith('/oauth/') || pathname.startsWith('/.well-known/') ||
         ['/auth', '/token', '/jwks', '/me', '/reg'].includes(pathname) ||
@@ -3275,7 +3279,7 @@ account. You can close this tab.</p></body></html>`);
           message: status >= 500 ? 'Internal server error.' : redactSecrets(error.message || 'Request failed.', [config.token]).slice(0, 500) } });
       }
     }
-    const isAdminApi = url.pathname.startsWith('/api/v1/');
+    const isAdminApi = url.pathname.startsWith('/api/');
     if (!((req.method === 'POST' && ['/mcp','/oauth/start','/oauth/callback'].includes(url.pathname)) ||
           (req.method === 'DELETE' && url.pathname === '/mcp') ||
           (isAdminApi && ['GET','POST','PUT','PATCH','DELETE'].includes(req.method)))) {
@@ -3325,8 +3329,12 @@ account. You can close this tab.</p></body></html>`);
       if (isAdminApi) {
         try {
           const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams, { store: config.foundation?.oauthStore, vault: config.foundation?.vault,
-            tenancy, audit: config.foundation?.audit });
-          return sendJson(res, admin.status, admin.body);
+            tenancy, audit: config.foundation?.audit,
+            servers: config.rawServers?.length ? config.rawServers : config.servers,
+            gatewayVersion: VERSION,
+            schemaVersion: config.foundation?.mode === 'product' ? 6 : null,
+            allowPrivate: Boolean(config.allowPrivateEndpoints) }, req.headers);
+          return sendJson(res, admin.status, admin.body, admin.headers || {});
         } catch (error) {
           const status = error?.status || 500;
           return sendJson(res, status, { error: { type: error?.type || error?.code || 'INTERNAL_ERROR',
