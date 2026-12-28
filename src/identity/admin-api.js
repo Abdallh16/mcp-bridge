@@ -4,7 +4,7 @@ const { IdentityError } = require('./service');
 // Minimum versioned control plane. The gateway authenticates the API token
 // first; every handler here is tenant-scoped through the principal, so IDs
 // from another organization resolve to 404, never to data.
-async function handleAdminApi(identity, principal, method, pathname, body = {}, query = new URLSearchParams()) {
+async function handleAdminApi(identity, approvals, principal, method, pathname, body = {}, query = new URLSearchParams()) {
   if (!identity) throw new IdentityError('NOT_FOUND', 'Admin API is available in product mode only.', 404);
   const actor = principal;
   const segments = pathname.split('/').filter(Boolean); // api, v1, ...
@@ -70,13 +70,56 @@ async function handleAdminApi(identity, principal, method, pathname, body = {}, 
       return { status: 201, body: await identity.setGrant(actor, {
         serverId: body.server_id, subjectType: body.subject_type, subjectId: body.subject_id,
         allowedTools: body.allowed_tools, deniedTools: body.denied_tools,
-        writePolicy: body.write_policy, status: body.status }) };
+        writePolicy: body.write_policy, unknownToolPolicy: body.unknown_tool_policy,
+        requiredApprovers: body.required_approvers, status: body.status }) };
     }
     if (method === 'DELETE' && !id) {
       return { status: 200, body: await identity.deleteGrant(actor, {
         serverId: body.server_id || query.get('server_id'),
         subjectType: body.subject_type || query.get('subject_type'),
         subjectId: body.subject_id || query.get('subject_id') }) };
+    }
+  }
+  if (resource === 'tool-classifications') {
+    if (!approvals) throw new IdentityError('NOT_FOUND', 'Classification API is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      return { status: 200, body: { classifications: await approvals.listClassifications(actor,
+        { serverId: query.get('server_id') || undefined }) } };
+    }
+    if (method === 'POST' && !id) {
+      return { status: 201, body: await approvals.setClassification(actor, {
+        serverId: body.server_id, toolName: body.tool_name, classification: body.classification,
+        catalogDigest: body.catalog_digest, readOnlyHint: body.read_only_hint,
+        destructiveHint: body.destructive_hint, notes: body.notes }) };
+    }
+    if (method === 'DELETE' && !id) {
+      return { status: 200, body: await approvals.deleteClassification(actor, {
+        serverId: body.server_id || query.get('server_id'),
+        toolName: body.tool_name || query.get('tool_name') }) };
+    }
+  }
+  if (resource === 'approvals') {
+    if (!approvals) throw new IdentityError('NOT_FOUND', 'Approval API is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      return { status: 200, body: { approvals: await approvals.listApprovals(actor,
+        { status: query.get('status') || undefined, limit: query.get('limit') || undefined }) } };
+    }
+    if (method === 'GET' && id && !action) {
+      return { status: 200, body: await approvals.getApproval(actor, id) };
+    }
+    if (method === 'POST' && id && action === 'decide') {
+      return { status: 200, body: await approvals.decideApproval(actor, id,
+        { decision: body.decision, reason: body.reason, channel: 'api' }) };
+    }
+    if (method === 'POST' && id && action === 'cancel') {
+      return { status: 200, body: await approvals.cancelApproval(actor, id) };
+    }
+  }
+  if (resource === 'executions') {
+    if (!approvals) throw new IdentityError('NOT_FOUND', 'Execution API is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      return { status: 200, body: { executions: await approvals.listExecutions(actor,
+        { limit: query.get('limit') || undefined }) } };
     }
   }
   throw new IdentityError('NOT_FOUND', 'Unknown admin API route.', 404);

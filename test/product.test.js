@@ -38,8 +38,8 @@ test('standard MCP multi-server gateway: lazy discovery, policies, isolation, re
   const search=await call('search_tools',{query:'documentation search'}); assert.equal(search.structuredContent.results[0].name,'search_docs');
   assert.equal((await call('describe_tool',{server_id:'docs',tool_name:'search_docs'})).structuredContent.tool.inputSchema.properties.q.type,'string');
   assert.match((await call('call_tool',{server_id:'docs',tool_name:'search_docs',arguments:{q:'x'}})).content[0].text,/docs:search_docs/);
-  const blocked=await call('call_tool',{server_id:'docs',tool_name:'delete_doc',arguments:{}}); assert.equal(blocked.isError,true); assert.equal(blocked.structuredContent.error_type,'CONFIRMATION_REQUIRED');
-  assert.equal((await call('call_tool',{server_id:'docs',tool_name:'delete_doc',arguments:{},confirm_write:true})).isError,false);
+  const blocked=await call('call_tool',{server_id:'docs',tool_name:'delete_doc',arguments:{}}); assert.equal(blocked.isError,true); assert.equal(blocked.structuredContent.error_type,'POLICY_DENIED'); // legacy writes restricted; confirm_write is a no-op
+  assert.equal((await call('call_tool',{server_id:'docs',tool_name:'delete_doc',arguments:{},confirm_write:true})).structuredContent.error_type,'POLICY_DENIED');
   assert.equal((await call('list_resources',{query:'readme'})).structuredContent.results.length,2);
   assert.match(JSON.stringify(await call('read_resource',{server_id:'crm',uri:'file://crm/readme'})),/hello from crm/);
   assert.equal((await call('list_prompts',{})).structuredContent.results.length,2);

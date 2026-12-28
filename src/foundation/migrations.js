@@ -169,6 +169,170 @@ CREATE TABLE server_grants (
 CREATE INDEX server_grants_subject_idx ON server_grants (tenant_id, subject_type, subject_id, status);
 `,
   },
+  {
+    version: 3,
+    name: 'tool_classification_approval_workflow',
+    sql: `
+-- Stage 3: operator tool classification + real approval workflow.
+-- confirm_write / readOnlyHint stop being authorization in product mode:
+-- existing 'confirm' grants become 'require_approval'.
+DO $$
+DECLARE c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname, conrelid::regclass::text AS tbl
+    FROM pg_constraint
+    WHERE contype = 'c' AND conrelid IN ('api_tokens'::regclass, 'server_grants'::regclass)
+      AND (pg_get_constraintdef(oid) LIKE '%mcp:read%' OR pg_get_constraintdef(oid) LIKE '%write_policy%')
+  LOOP
+    EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', c.tbl, c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE api_tokens ADD CONSTRAINT api_tokens_scopes_check CHECK (
+  jsonb_typeof(scopes) = 'array' AND
+  scopes <@ '["mcp:read","mcp:call","mcp:write:request","admin:users","admin:tokens","admin:servers","admin:policies","approvals:decide"]'::jsonb);
+UPDATE server_grants SET write_policy = 'require_approval' WHERE write_policy = 'confirm';
+ALTER TABLE server_grants
+  ALTER COLUMN write_policy SET DEFAULT 'require_approval',
+  ADD CONSTRAINT server_grants_write_policy_check
+    CHECK (write_policy IN ('allow','require_approval','deny')),
+  ADD COLUMN unknown_tool_policy TEXT NOT NULL DEFAULT 'require_approval'
+    CHECK (unknown_tool_policy IN ('require_approval','deny')),
+  ADD COLUMN required_approvers INTEGER
+    CHECK (required_approvers IS NULL OR required_approvers IN (1,2)),
+  ADD COLUMN policy_version BIGINT NOT NULL DEFAULT 1 CHECK (policy_version > 0);
+CREATE TABLE tenant_policy_state (
+  tenant_id UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE RESTRICT,
+  version BIGINT NOT NULL DEFAULT 1 CHECK (version > 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO tenant_policy_state (tenant_id) SELECT id FROM organizations
+  ON CONFLICT (tenant_id) DO NOTHING;
+CREATE TABLE tool_classifications (
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  server_id TEXT NOT NULL CHECK (server_id ~ '^[A-Za-z0-9._-]{1,64}$'),
+  tool_name TEXT NOT NULL CHECK (char_length(tool_name) BETWEEN 1 AND 256),
+  classification TEXT NOT NULL CHECK (classification IN ('read','write','destructive','unknown')),
+  catalog_digest TEXT NOT NULL CHECK (catalog_digest ~ '^[0-9a-f]{64}$'),
+  upstream_read_only_hint BOOLEAN,
+  upstream_destructive_hint BOOLEAN,
+  source TEXT NOT NULL DEFAULT 'operator' CHECK (source IN ('operator','import')),
+  reviewed_by UUID,
+  reviewed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  notes TEXT CHECK (notes IS NULL OR char_length(notes) <= 500),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, server_id, tool_name),
+  FOREIGN KEY (tenant_id, reviewed_by)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT
+);
+CREATE TABLE approvals (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  requester_user_id UUID NOT NULL,
+  requester_token_id UUID NOT NULL,
+  gateway_session_id UUID NOT NULL,
+  server_id TEXT NOT NULL CHECK (server_id ~ '^[A-Za-z0-9._-]{1,64}$'),
+  server_origin TEXT CHECK (server_origin IS NULL OR char_length(server_origin) <= 512),
+  tool_name TEXT NOT NULL CHECK (char_length(tool_name) BETWEEN 1 AND 256),
+  classification TEXT NOT NULL CHECK (classification IN ('write','destructive','unknown')),
+  catalog_digest TEXT NOT NULL CHECK (catalog_digest ~ '^[0-9a-f]{64}$'),
+  policy_version BIGINT NOT NULL CHECK (policy_version > 0),
+  arguments_digest TEXT NOT NULL CHECK (arguments_digest ~ '^[0-9a-f]{64}$'),
+  argument_summary JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(argument_summary) = 'object'),
+  nonce_hash TEXT NOT NULL CHECK (nonce_hash ~ '^[0-9a-f]{64}$'),
+  required_approvals INTEGER NOT NULL DEFAULT 1 CHECK (required_approvals IN (1,2)),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','approved','denied','expired','consumed','cancelled','execution_unknown')),
+  expires_at TIMESTAMPTZ NOT NULL,
+  decided_at TIMESTAMPTZ,
+  consumed_at TIMESTAMPTZ,
+  cancelled_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, id),
+  FOREIGN KEY (tenant_id, requester_user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, requester_token_id)
+    REFERENCES api_tokens(tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, gateway_session_id)
+    REFERENCES gateway_sessions(tenant_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX approvals_tenant_status_idx ON approvals (tenant_id, status, expires_at);
+CREATE INDEX approvals_requester_idx ON approvals (tenant_id, requester_user_id, created_at DESC);
+CREATE UNIQUE INDEX approvals_active_binding_idx ON approvals
+  (tenant_id, requester_user_id, gateway_session_id, server_id, tool_name,
+   arguments_digest, catalog_digest, policy_version)
+  WHERE status IN ('pending','approved');
+CREATE TABLE approval_decisions (
+  tenant_id UUID NOT NULL,
+  approval_id UUID NOT NULL,
+  approver_user_id UUID NOT NULL,
+  approver_token_id UUID,
+  decision TEXT NOT NULL CHECK (decision IN ('approve','deny')),
+  channel TEXT NOT NULL CHECK (channel IN ('web','api','cli')),
+  reason TEXT CHECK (reason IS NULL OR char_length(reason) <= 500),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, approval_id, approver_user_id),
+  FOREIGN KEY (tenant_id, approval_id) REFERENCES approvals(tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, approver_user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, approver_token_id)
+    REFERENCES api_tokens(tenant_id, id) ON DELETE RESTRICT
+);
+CREATE TABLE executions (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  approval_id UUID,
+  requester_user_id UUID NOT NULL,
+  gateway_session_id UUID,
+  server_id TEXT NOT NULL CHECK (server_id ~ '^[A-Za-z0-9._-]{1,64}$'),
+  tool_name TEXT NOT NULL CHECK (char_length(tool_name) BETWEEN 1 AND 256),
+  classification TEXT NOT NULL CHECK (classification IN ('read','write','destructive','unknown')),
+  arguments_digest TEXT NOT NULL CHECK (arguments_digest ~ '^[0-9a-f]{64}$'),
+  catalog_digest TEXT NOT NULL CHECK (catalog_digest ~ '^[0-9a-f]{64}$'),
+  policy_version BIGINT NOT NULL CHECK (policy_version > 0),
+  idempotency_key TEXT NOT NULL CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
+  status TEXT NOT NULL DEFAULT 'started'
+    CHECK (status IN ('started','succeeded','failed','execution_unknown')),
+  outcome_error_type TEXT CHECK (outcome_error_type IS NULL OR char_length(outcome_error_type) <= 128),
+  response_bytes INTEGER CHECK (response_bytes IS NULL OR response_bytes >= 0),
+  response_digest TEXT CHECK (response_digest IS NULL OR response_digest ~ '^[0-9a-f]{64}$'),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at TIMESTAMPTZ,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, idempotency_key),
+  FOREIGN KEY (tenant_id, approval_id) REFERENCES approvals(tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, requester_user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, gateway_session_id)
+    REFERENCES gateway_sessions(tenant_id, id) ON DELETE RESTRICT
+);
+CREATE UNIQUE INDEX executions_approval_idx ON executions (tenant_id, approval_id)
+  WHERE approval_id IS NOT NULL;
+CREATE INDEX executions_tenant_started_idx ON executions (tenant_id, started_at DESC);
+CREATE TABLE approval_web_sessions (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  user_id UUID NOT NULL,
+  api_token_id UUID NOT NULL,
+  session_hash TEXT NOT NULL UNIQUE CHECK (session_hash ~ '^[0-9a-f]{64}$'),
+  csrf_hash TEXT NOT NULL CHECK (csrf_hash ~ '^[0-9a-f]{64}$'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, api_token_id)
+    REFERENCES api_tokens(tenant_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX approval_web_sessions_expiry_idx ON approval_web_sessions (expires_at)
+  WHERE revoked_at IS NULL;
+`,
+  },
 ];
 for (const migration of MIGRATIONS) migration.checksum = sha256Hex(migration.sql.trim());
 const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

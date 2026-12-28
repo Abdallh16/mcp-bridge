@@ -10,6 +10,7 @@ const { PgDatabase } = require('../src/foundation/database');
 const { migrate } = require('../src/foundation/migrations');
 const { AuditService } = require('../src/foundation/repositories');
 const { IdentityService } = require('../src/identity/service');
+const { ApprovalService } = require('../src/approvals/service');
 
 function parseArgs(argv) {
   const [command, subcommand, ...rest] = argv;
@@ -37,9 +38,17 @@ const usage = `Usage:
   node scripts/admin.js token list --org acme [--user-id UUID]
   node scripts/admin.js token rotate --org acme --token-id UUID [--overlap-seconds 86400]
   node scripts/admin.js token revoke --org acme --token-id UUID
-  node scripts/admin.js grant set --org acme --server docs --subject-type role --subject-id member [--allowed-tools search_*] [--write-policy confirm]
+  node scripts/admin.js grant set --org acme --server docs --subject-type role --subject-id member [--allowed-tools search_*] [--write-policy require_approval|allow|deny] [--unknown-policy require_approval|deny] [--required-approvers 1|2]
   node scripts/admin.js grant list --org acme
   node scripts/admin.js grant delete --org acme --server docs --subject-type role --subject-id member
+  node scripts/admin.js classify set --org acme --server docs --tool delete_doc --classification destructive --catalog-digest <sha256 from describe_tool> --reviewed-by UUID [--notes text]
+  node scripts/admin.js classify list --org acme [--server docs]
+  node scripts/admin.js classify delete --org acme --server docs --tool delete_doc
+  node scripts/admin.js approval list --org acme [--status pending]
+  node scripts/admin.js approval show --org acme --approval-id UUID
+  node scripts/admin.js approval decide --org acme --approval-id UUID --user-id UUID --decision approve|deny [--reason text]
+  node scripts/admin.js approval cancel --org acme --approval-id UUID
+  node scripts/admin.js execution list --org acme
   node scripts/admin.js import-legacy --file mcp-bridge.config.json --slug acme --name "Acme" [--owner-id alice] [--expires-days 30]`;
 
 async function main() {
@@ -51,6 +60,7 @@ async function main() {
     await migrate(database);
     const audit = new AuditService(database, { signingKey: config.keyring.keys.get(config.keyring.activeKeyId) });
     const identity = new IdentityService(database, audit);
+    const approvals = new ApprovalService(database, audit, { approvalTtlMs: config.approvalTtlMs });
     const system = { system: true };
     const tenantActor = async () => {
       const org = await identity.getOrganizationBySlug(flags.org);
@@ -98,12 +108,35 @@ async function main() {
     } else if (command === 'grant' && subcommand === 'set') {
       result = await identity.setGrant(await tenantActor(), { serverId: flags.server, subjectType: flags.subject_type,
         subjectId: flags.subject_id, allowedTools: flags.allowed_tools ? list(flags.allowed_tools) : undefined,
-        deniedTools: list(flags.denied_tools) || [], writePolicy: flags.write_policy, status: flags.status });
+        deniedTools: list(flags.denied_tools) || [], writePolicy: flags.write_policy,
+        unknownToolPolicy: flags.unknown_policy, requiredApprovers: flags.required_approvers,
+        status: flags.status });
     } else if (command === 'grant' && subcommand === 'list') {
       result = { grants: await identity.listGrants(await tenantActor()) };
     } else if (command === 'grant' && subcommand === 'delete') {
       result = await identity.deleteGrant(await tenantActor(),
         { serverId: flags.server, subjectType: flags.subject_type, subjectId: flags.subject_id });
+    } else if (command === 'classify' && subcommand === 'set') {
+      result = await approvals.setClassification(await tenantActor(), { serverId: flags.server,
+        toolName: flags.tool, classification: flags.classification, catalogDigest: flags.catalog_digest,
+        reviewedBy: flags.reviewed_by, notes: flags.notes });
+    } else if (command === 'classify' && subcommand === 'list') {
+      result = { classifications: await approvals.listClassifications(await tenantActor(), { serverId: flags.server }) };
+    } else if (command === 'classify' && subcommand === 'delete') {
+      result = await approvals.deleteClassification(await tenantActor(), { serverId: flags.server, toolName: flags.tool });
+    } else if (command === 'approval' && subcommand === 'list') {
+      result = { approvals: await approvals.listApprovals(await tenantActor(), { status: flags.status }) };
+    } else if (command === 'approval' && subcommand === 'show') {
+      result = await approvals.getApproval(await tenantActor(), flags.approval_id);
+    } else if (command === 'approval' && subcommand === 'decide') {
+      // Operator shell is the independent channel; the named approver is
+      // still recorded and destructive distinct-approver rules still apply.
+      result = await approvals.decideApproval(await tenantActor(), flags.approval_id,
+        { decision: flags.decision, reason: flags.reason, channel: 'cli', approverUserId: flags.user_id });
+    } else if (command === 'approval' && subcommand === 'cancel') {
+      result = await approvals.cancelApproval(await tenantActor(), flags.approval_id);
+    } else if (command === 'execution' && subcommand === 'list') {
+      result = { executions: await approvals.listExecutions(await tenantActor()) };
     } else if (command === 'import-legacy') {
       const raw = JSON.parse(fs.readFileSync(flags.file, 'utf8'));
       result = await identity.importLegacyUsers(system, { slug: flags.slug, name: flags.name, users: raw.users,

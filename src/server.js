@@ -10,8 +10,11 @@ const tls = require('node:tls');
 const { PassThrough } = require('node:stream');
 const { foundationConfigFromEnv } = require('./foundation');
 const { handleAdminApi } = require('./identity/admin-api');
+const { catalogDigestForTool, argumentsDigest } = require('./approvals/service');
+const { canonicalJson, sha256Hex } = require('./foundation/canonical');
+const approvalHttp = require('./approvals/http');
 
-const VERSION = '2.2.0-identity.1';
+const VERSION = '2.3.0-approvals.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -48,11 +51,13 @@ function stringArray(value, label) {
 }
 function normalizePolicy(raw={}, label='policy') {
   if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error(`${label} must be an object.`);
-  const writePolicy = raw.writePolicy ?? raw.write_policy ?? 'confirm';
-  if (!['allow','confirm','deny'].includes(writePolicy)) throw new Error(`${label}.writePolicy must be allow, confirm or deny.`);
+  const rawWritePolicy = raw.writePolicy ?? raw.write_policy;
+  const writePolicy = rawWritePolicy === 'require_approval' ? 'confirm' : (rawWritePolicy ?? 'confirm');
+  if (!['allow','confirm','deny'].includes(writePolicy)) throw new Error(`${label}.writePolicy must be allow, confirm, require_approval or deny.`);
   return {
     readOnly: Boolean(raw.readOnly ?? raw.read_only ?? false),
     writePolicy,
+    writePolicyExplicit: rawWritePolicy !== undefined,
     allowServers: stringArray(raw.allowServers ?? raw.allow_servers, `${label}.allowServers`),
     denyServers: stringArray(raw.denyServers ?? raw.deny_servers, `${label}.denyServers`) || [],
     allowTools: stringArray(raw.allowTools ?? raw.allow_tools, `${label}.allowTools`),
@@ -1371,7 +1376,7 @@ function createGateway(userConfig = {}) {
   }
   function grantFor(principal, definition) {
     if (!principal.tenantId) return null;
-    if (definition.dynamic) return { server_id: definition.id, allowed_tools: null, denied_tools: [], write_policy: 'confirm' };
+    if (definition.dynamic) return { server_id: definition.id, allowed_tools: null, denied_tools: [], write_policy: 'require_approval', unknown_tool_policy: 'require_approval', required_approvers: null };
     const grants = principal.grants || [];
     // Most specific wins: exact user > exact role > wildcard user > wildcard role.
     const rank = (g) => (g.server_id === definition.id ? 0 : g.server_id === '*' ? 2 : 99) + (g.subject_type === 'user' ? 0 : 1);
@@ -1389,14 +1394,11 @@ function createGateway(userConfig = {}) {
       const grant = grantFor(principal, definition);
       if (!grant) throw new BridgeError('POLICY_DENIED', 'No server grant allows this MCP server for this user.', 403);
       policy.grant = grant;
-      if (grant.write_policy) {
-        policy.writePolicy = ['deny','confirm','allow'].find(v => policy.writePolicy === v || grant.write_policy === v) || 'confirm';
-      }
     }
     return policy;
   }
   function toolKey(serverId, toolName) { return `${serverId}:${toolName}`; }
-  function assertToolAllowed(principal, definition, tool, args = {}) {
+  function assertToolListed(principal, definition, tool) {
     const policy = assertServerAllowed(principal, definition);
     const key = toolKey(definition.id, tool.name);
     if ((!allowedByList(policy.allowTools, key) && !allowedByList(policy.allowTools, tool.name)) || deniedByList(policy.denyTools, key) || deniedByList(policy.denyTools, tool.name)) {
@@ -1407,17 +1409,31 @@ function createGateway(userConfig = {}) {
         deniedByList(grant.denied_tools, key) || deniedByList(grant.denied_tools, tool.name))) {
       throw new BridgeError('POLICY_DENIED', 'This MCP tool is not allowed by the server grant.', 403);
     }
-    const readOnly = tool.annotations?.readOnlyHint === true;
-    if (principal.tenantId) {
-      if (readOnly) requireScope(principal, ['mcp:read', 'mcp:call']);
-      else { requireScope(principal, ['mcp:call']); requireScope(principal, ['mcp:write:request']); }
+    return policy;
+  }
+  // Legacy mode has no operator classification or approval channel, so
+  // writes are restricted by default: confirm_write is a deprecated no-op
+  // and only an explicit writePolicy:"allow" (permissive legacy mode, with
+  // no explicit confirm/deny on the server) executes write/unknown tools.
+  // Annotated reads keep working in legacy mode only; product mode never
+  // trusts readOnlyHint.
+  function legacyWriteAllowed(principal, definition) {
+    const a = principal.policy || config.policy;
+    const b = definition?.policy;
+    if (a.readOnly || b?.readOnly) return false;
+    if (a.writePolicyExplicit && a.writePolicy !== 'allow') return false;
+    if (b?.writePolicyExplicit && b.writePolicy !== 'allow') return false;
+    return Boolean((a.writePolicyExplicit && a.writePolicy === 'allow') ||
+      (b?.writePolicyExplicit && b.writePolicy === 'allow'));
+  }
+  function productWritePolicy(principal, definition, grant) {
+    let policy = grant?.write_policy || 'require_approval';
+    const serverPolicy = definition?.policy;
+    if (serverPolicy?.writePolicyExplicit) {
+      if (serverPolicy.writePolicy === 'deny') policy = 'deny';
+      else if (serverPolicy.writePolicy === 'confirm' && policy === 'allow') policy = 'require_approval';
     }
-    if (!readOnly) {
-      if (policy.readOnly || policy.writePolicy === 'deny') throw new BridgeError('POLICY_DENIED', 'Write-capable or unclassified MCP tools are blocked by policy.', 403);
-      if (policy.writePolicy === 'confirm' && args.confirm_write !== true) {
-        throw new BridgeError('CONFIRMATION_REQUIRED', 'This tool may change data. Retry with confirm_write=true after user confirmation.', 409);
-      }
-    }
+    if (principal.role === 'readonly' || principal.policy?.readOnly) policy = 'deny';
     return policy;
   }
   function registryFor(principal) {
@@ -1594,16 +1610,28 @@ function createGateway(userConfig = {}) {
     }
     return score;
   }
-  function compactTool(state, tool, score) {
+  function serverOrigin(state) {
+    try { return new URL(state.definition.endpoint).origin; } catch { return null; }
+  }
+  function compactTool(state, tool, score, classificationRow = null, productMode = false) {
+    const catalogDigest = catalogDigestForTool(state.definition.id, tool, serverOrigin(state));
+    const stale = Boolean(classificationRow && classificationRow.catalog_digest !== catalogDigest);
+    const classification = productMode
+      ? (classificationRow && !stale ? classificationRow.classification : 'unknown') : 'unknown';
     return { server_id: state.definition.id, server_name: state.definition.name, name: tool.name,
-      description: String(tool.description||'').slice(0,1000), read_only: tool.annotations?.readOnlyHint === true,
-      destructive: tool.annotations?.destructiveHint === true, score };
+      description: String(tool.description||'').slice(0,1000),
+      // read_only is operator classification in product mode; the upstream
+      // hint is reported separately and never authorizes anything there.
+      read_only: productMode ? classification === 'read' : tool.annotations?.readOnlyHint === true,
+      read_only_hint: tool.annotations?.readOnlyHint === true,
+      destructive_hint: tool.annotations?.destructiveHint === true,
+      classification, classification_stale: stale, catalog_digest: catalogDigest, score };
   }
   const META_TOOLS = [
     {name:'list_servers',description:'List configured MCP servers and connection/catalog status without exposing secrets.',inputSchema:{type:'object',properties:{refresh:{type:'boolean'}},additionalProperties:false},annotations:{readOnlyHint:true}},
     {name:'search_tools',description:'Search tools across allowed MCP servers by name, description and server. Returns compact matches only.',inputSchema:{type:'object',properties:{query:{type:'string'},server_id:{type:'string'},limit:{type:'integer',minimum:1,maximum:100}},additionalProperties:false},annotations:{readOnlyHint:true}},
     {name:'describe_tool',description:'Get the full input schema and annotations for one upstream tool.',inputSchema:{type:'object',properties:{server_id:{type:'string'},tool_name:{type:'string'}},required:['server_id','tool_name'],additionalProperties:false},annotations:{readOnlyHint:true}},
-    {name:'call_tool',description:'Call one upstream tool. Write-capable/unclassified tools may require confirm_write=true by policy.',inputSchema:{type:'object',properties:{server_id:{type:'string'},tool_name:{type:'string'},arguments:{type:'object'},confirm_write:{type:'boolean'}},required:['server_id','tool_name'],additionalProperties:false},annotations:{readOnlyHint:false}},
+    {name:'call_tool',description:'Call one upstream tool. In product mode write/destructive/unknown tools require a human approval: first call returns APPROVAL_REQUIRED with approval_id and approval_nonce; retry with the exact same arguments plus approval_id and approval_nonce after a human approves in the approval channel. confirm_write is a deprecated no-op and never approves anything.',inputSchema:{type:'object',properties:{server_id:{type:'string'},tool_name:{type:'string'},arguments:{type:'object'},approval_id:{type:'string'},approval_nonce:{type:'string'},idempotency_key:{type:'string'},confirm_write:{type:'boolean',description:'Deprecated no-op; not an approval.'}},required:['server_id','tool_name'],additionalProperties:false},annotations:{readOnlyHint:false}},
     {name:'list_resources',description:'List resources across allowed MCP servers, optionally filtered by query/server.',inputSchema:{type:'object',properties:{query:{type:'string'},server_id:{type:'string'},limit:{type:'integer',minimum:1,maximum:100}},additionalProperties:false},annotations:{readOnlyHint:true}},
     {name:'read_resource',description:'Read one resource from an allowed MCP server by URI.',inputSchema:{type:'object',properties:{server_id:{type:'string'},uri:{type:'string'}},required:['server_id','uri'],additionalProperties:false},annotations:{readOnlyHint:true}},
     {name:'list_prompts',description:'List prompts across allowed MCP servers, optionally filtered by query/server.',inputSchema:{type:'object',properties:{query:{type:'string'},server_id:{type:'string'},limit:{type:'integer',minimum:1,maximum:100}},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -1613,6 +1641,101 @@ function createGateway(userConfig = {}) {
   ];
   function toolResult(value) {
     return { content: [{ type:'text', text: JSON.stringify(value) }], structuredContent: value, isError:false };
+  }
+  const DEFINITE_EXECUTION_FAILURES = new Set(['POLICY_DENIED','FORBIDDEN','RATE_LIMITED',
+    'AUTH_REQUIRED','INVALID_ARGUMENTS','INVALID_ENDPOINT','UNKNOWN_TOOL','UNKNOWN_SERVER','REMOTE_TOOL_ERROR']);
+  async function executeTracked(principal, state, tool, toolArgs, signal, execution, begin) {
+    const record = execution || await begin();
+    try {
+      const result = await upstreamRequest(principal, state, 'tools/call',
+        { name: tool.name, arguments: toolArgs }, signal);
+      const text = canonicalJson(result ?? null);
+      try {
+        await config.foundation.approvals.finishExecution(principal, record.id,
+          { status: 'succeeded', responseBytes: Buffer.byteLength(text), responseDigest: sha256Hex(text) });
+      } catch { config.foundation.logger?.error('execution_finish_failed', { execution_id: record.id }); }
+      return result;
+    } catch (error) {
+      // Ambiguous outcomes (timeout, abort, reset, oversized/truncated
+      // response) may already have executed upstream: mark
+      // execution_unknown and never retry the write automatically.
+      const status = DEFINITE_EXECUTION_FAILURES.has(error?.type) ? 'failed' : 'execution_unknown';
+      try {
+        await config.foundation.approvals.finishExecution(principal, record.id,
+          { status, errorType: error?.type || 'INTERNAL_ERROR' });
+      } catch { config.foundation.logger?.error('execution_finish_failed', { execution_id: record.id }); }
+      if (status === 'execution_unknown' && record.approval_id) {
+        error.executionUnknown = true; error.executionId = record.id;
+      }
+      throw error;
+    }
+  }
+  async function callUpstreamTool(principal, state, tool, args, toolArgs, signal) {
+    const policy = assertToolListed(principal, state.definition, tool);
+    if (!principal.tenantId) {
+      const hintedRead = tool.annotations?.readOnlyHint === true;
+      if (!hintedRead && !legacyWriteAllowed(principal, state.definition)) {
+        throw new BridgeError('POLICY_DENIED',
+          'Legacy mode restricts write/unknown tools: confirm_write is a deprecated no-op and does not approve writes. ' +
+          'Migrate to product mode approvals, or explicitly set writePolicy:"allow" for permissive legacy mode.', 403);
+      }
+      return upstreamRequest(principal, state, 'tools/call', { name: tool.name, arguments: toolArgs }, signal);
+    }
+    const approvals = config.foundation?.approvals;
+    if (!approvals) throw new BridgeError('POLICY_DENIED', 'Approval service is unavailable; writes fail closed.', 503);
+    const origin = serverOrigin(state);
+    const catalogDigest = catalogDigestForTool(state.definition.id, tool, origin);
+    const row = await approvals.getClassification(principal.tenantId, state.definition.id, tool.name);
+    const stale = Boolean(row && row.catalog_digest !== catalogDigest);
+    const classification = row && !stale ? row.classification : 'unknown';
+    const policyVersion = await approvals.policyVersion(principal.tenantId);
+    if (classification === 'read') {
+      requireScope(principal, ['mcp:read', 'mcp:call']);
+    } else {
+      requireScope(principal, ['mcp:call']);
+      requireScope(principal, ['mcp:write:request']);
+    }
+    const begin = () => approvals.beginExecution(principal, {
+      serverId: state.definition.id, toolName: tool.name, classification, catalogDigest,
+      policyVersion, args: toolArgs, idempotencyKey: args.idempotency_key });
+    if (classification === 'read') {
+      return executeTracked(principal, state, tool, toolArgs, signal, null, begin);
+    }
+    const grant = policy.grant || {};
+    const writePolicy = productWritePolicy(principal, state.definition, grant);
+    if (writePolicy === 'deny' || (classification === 'unknown' && grant.unknown_tool_policy === 'deny')) {
+      throw new BridgeError('POLICY_DENIED',
+        classification === 'unknown'
+          ? 'Unclassified tools are denied by policy until an operator classifies them.'
+          : 'Write tools are denied by policy for this server grant.', 403);
+    }
+    // Grant "allow" only ever covers operator-classified low-risk writes.
+    // Destructive and unknown tools always require human approval.
+    if (classification === 'write' && writePolicy === 'allow' && !args.approval_id) {
+      return executeTracked(principal, state, tool, toolArgs, signal, null, begin);
+    }
+    if (!args.approval_id) {
+      const requiredApprovals = grant.required_approvers ??
+        (classification === 'write' ? 1 : 2);
+      const { approval, nonce } = await approvals.requestApproval(principal, {
+        serverId: state.definition.id, serverOrigin: origin, toolName: tool.name,
+        classification, catalogDigest, policyVersion, args: toolArgs, requiredApprovals });
+      const structured = { approval_required: true, error_type: 'APPROVAL_REQUIRED',
+        approval_id: approval.id, approval_nonce: nonce, status: approval.status,
+        classification, required_approvals: approval.required_approvals,
+        approvals_received: approval.approvals_received, expires_at: approval.expires_at,
+        arguments_digest: argumentsDigest(toolArgs), catalog_digest: catalogDigest,
+        policy_version: policyVersion,
+        instructions: 'A human must approve in the approval channel (web UI, API or CLI). ' +
+          'Then retry call_tool with the exact same arguments plus approval_id and approval_nonce. ' +
+          'confirm_write does not approve anything.' };
+      return { content: [{ type: 'text', text: JSON.stringify(structured) }],
+        structuredContent: structured, isError: true };
+    }
+    const { execution } = await approvals.consumeApproval(principal, {
+      approvalId: args.approval_id, nonce: args.approval_nonce, serverId: state.definition.id, serverOrigin: origin,
+      toolName: tool.name, classification, catalogDigest, policyVersion, args: toolArgs });
+    return executeTracked(principal, state, tool, toolArgs, signal, execution, begin);
   }
   async function executeMetaTool(principal, name, args, signal) {
     if (!args || typeof args!=='object' || Array.isArray(args)) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object.');
@@ -1646,12 +1769,15 @@ function createGateway(userConfig = {}) {
     }
     if (['search_tools','list_resources','list_prompts'].includes(name)) {
       const states=args.server_id?[getState(principal,args.server_id)]:[...registryFor(principal).values()].filter(s=>{try{assertServerAllowed(principal,s.definition);return true;}catch{return false;}});
-      const settled=await Promise.allSettled(states.map(async state=>({state,catalog:await ensureCatalog(principal,state,signal)})));
+      const settled=await Promise.allSettled(states.map(async state=>({state,catalog:await ensureCatalog(principal,state,signal),
+        classifications: principal.tenantId && config.foundation?.approvals
+          ? await config.foundation.approvals.getClassifications(principal.tenantId, state.definition.id).catch(()=>new Map())
+          : new Map()})));
       const query=String(args.query||'').slice(0,500); const results=[]; const errors=[];
       for(const item of settled){
         if(item.status==='rejected'){errors.push({error_type:item.reason?.type||'CONNECT_FAILED'});continue;}
-        const {state,catalog}=item.value;
-        if(name==='search_tools') for(const tool of catalog.tools){const score=searchScore(query,[tool.name,tool.description,state.definition.id+' '+state.definition.name]); if(score>0) results.push(compactTool(state,tool,score));}
+        const {state,catalog,classifications}=item.value;
+        if(name==='search_tools') for(const tool of catalog.tools){const score=searchScore(query,[tool.name,tool.description,state.definition.id+' '+state.definition.name]); if(score>0) results.push(compactTool(state,tool,score,classifications?.get(tool.name)||null,Boolean(principal.tenantId)));}
         if(name==='list_resources') for(const r of catalog.resources){const score=searchScore(query,[r.name,r.description,state.definition.id]); if(score>0) results.push({server_id:state.definition.id,...r,score});}
         if(name==='list_prompts') for(const pr of catalog.prompts){const score=searchScore(query,[pr.name,pr.description,state.definition.id]); if(score>0) results.push({server_id:state.definition.id,...pr,score});}
       }
@@ -1662,11 +1788,24 @@ function createGateway(userConfig = {}) {
       const state=getState(principal,args.server_id); const catalog=await ensureCatalog(principal,state,signal);
       const tool=catalog.tools.find(t=>t.name===args.tool_name);
       if(!tool) throw new BridgeError('UNKNOWN_TOOL','Unknown MCP tool.',404);
-      if(name==='describe_tool') return toolResult({server_id:state.definition.id,tool});
-      assertToolAllowed(principal,state.definition,tool,args);
+      if(name==='describe_tool'){
+        assertToolListed(principal,state.definition,tool);
+        const catalogDigest=catalogDigestForTool(state.definition.id,tool,serverOrigin(state));
+        let classification='unknown', stale=false, reviewedBy=null;
+        if(principal.tenantId && config.foundation?.approvals){
+          const row=await config.foundation.approvals.getClassification(principal.tenantId,state.definition.id,tool.name);
+          stale=Boolean(row&&row.catalog_digest!==catalogDigest);
+          classification=row&&!stale?row.classification:'unknown';
+          reviewedBy=row?.reviewed_by||null;
+        }
+        return toolResult({server_id:state.definition.id,tool,catalog_digest:catalogDigest,
+          classification,classification_stale:stale,reviewed_by:reviewedBy,
+          read_only_hint:tool.annotations?.readOnlyHint===true,
+          destructive_hint:tool.annotations?.destructiveHint===true});
+      }
       const toolArgs=args.arguments===undefined?{}:args.arguments;
       if(!toolArgs||typeof toolArgs!=='object'||Array.isArray(toolArgs)) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object.');
-      return upstreamRequest(principal,state,'tools/call',{name:tool.name,arguments:toolArgs},signal);
+      return callUpstreamTool(principal,state,tool,args,toolArgs,signal);
     }
     if (name === 'read_resource') {
       const state=getState(principal,args.server_id);
@@ -1722,7 +1861,7 @@ function createGateway(userConfig = {}) {
         id=crypto.randomBytes(32).toString('base64url'); const now=config.now();
         clientSessions.set(id,{id,ownerId:principal.id,protocolVersion,initialized:false,createdAt:now,expiresAt:now+config.sessionTtlMs,clientInfo:capStoredJson(params.clientInfo)});
       }
-      return { result:{protocolVersion,capabilities:{tools:{listChanged:false},resources:{},prompts:{}},serverInfo:{name:'mcp-bridge',version:VERSION},instructions:'Use list_servers and search_tools first; describe_tool before call_tool. Write tools may require confirmation.'}, headers:{'mcp-session-id':id} };
+      return { result:{protocolVersion,capabilities:{tools:{listChanged:false},resources:{},prompts:{}},serverInfo:{name:'mcp-bridge',version:VERSION},instructions:'Use list_servers and search_tools first; describe_tool before call_tool. Write, destructive and unclassified tools require human approval in product mode; confirm_write never approves anything.'}, headers:{'mcp-session-id':id} };
     }
     const sessionId=req.headers['mcp-session-id'];
     let session=null;
@@ -1731,6 +1870,7 @@ function createGateway(userConfig = {}) {
       if (!sessionId) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
       try { session=await config.foundation.identity.validateGatewaySession(principal,sessionId,{ttlMs:config.sessionTtlMs}); }
       catch (error) { throw new BridgeError(error.type||'UNKNOWN_SESSION', error.message, error.status||404); }
+      principal.gatewaySessionId=session.id;
       const version=req.headers['mcp-protocol-version'];
       if(version&&session.protocol_version&&version!==session.protocol_version) throw new BridgeError('INVALID_ARGUMENTS','MCP protocol version does not match the session.',400);
     } else if (sessionId) {
@@ -1749,7 +1889,7 @@ function createGateway(userConfig = {}) {
       try { return {result:await executeMetaTool(principal,params.name,params.arguments||{},signal)}; }
       catch(error) {
         if(error?.type==='CLIENT_ABORTED') throw error;
-        return {result:{content:[{type:'text',text:redactSecrets(error.message||'Tool call failed',[config.token,...config.users.map(u=>u.token)]).slice(0,500)}],structuredContent:{error_type:error.type||'INTERNAL_ERROR'},isError:true}};
+        return {result:{content:[{type:'text',text:redactSecrets(error.message||'Tool call failed',[config.token,...config.users.map(u=>u.token)]).slice(0,500)}],structuredContent:{error_type:error.type||'INTERNAL_ERROR',...(error.executionUnknown?{execution_unknown:true,execution_id:error.executionId}:{})},isError:true}};
       }
     }
     if (method==='resources/list') {
@@ -1768,8 +1908,8 @@ function createGateway(userConfig = {}) {
   async function handleMethod(method, params, principal, req, signal) {
     if (method==='connect_mcp' && principal.tenantId) requireScope(principal, ['admin:servers']);
     if (method==='connect_mcp' && (principal.tenantId || config.users.length || config.servers.length) && !effectivePolicy(principal).allowDynamicServers) throw new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403);
-    if (method==='call_mcp_tool') { requireScope(principal, ['mcp:call']); requireScope(principal, ['mcp:write:request']); }
-    if (method==='call_mcp_tool' && effectivePolicy(principal).readOnly) throw new BridgeError('POLICY_DENIED','Legacy tool calls are blocked in read-only mode because tool annotations are unavailable.',403);
+    if (method==='call_mcp_tool' && principal.tenantId) throw new BridgeError('POLICY_DENIED','Legacy call_mcp_tool is disabled in product mode because it has no operator classification or approval binding; use call_tool.',403);
+    if (method==='call_mcp_tool' && !legacyWriteAllowed(principal, null)) throw new BridgeError('POLICY_DENIED','Legacy tool calls are restricted: tool classification is unavailable on this path and confirm_write does not approve writes. Migrate to product mode approvals, or explicitly set writePolicy:"allow" for permissive legacy mode. Legacy reads (connect/discover/status) remain available.',403);
     switch (method) {
       case 'connect_mcp':
         return connect(params, principal, signal);
@@ -1966,6 +2106,70 @@ function createGateway(userConfig = {}) {
     if (req.method === 'GET' && url.pathname === '/mcp') {
       return sendJson(res,405,{jsonrpc:'2.0',id:null,error:{code:-32000,message:'Server-initiated SSE streams are not offered; use POST /mcp.',data:{type:'METHOD_NOT_ALLOWED'}}},{allow:'POST, DELETE'});
     }
+    if (url.pathname === '/approvals' || url.pathname.startsWith('/approvals/')) {
+      const approvals = config.foundation?.approvals;
+      const identity = config.foundation?.identity;
+      if (!approvals || !identity) {
+        return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Approval web channel is available in product mode only.', 404));
+      }
+      try {
+        checkRateLimit(`approvals|${clientKey(req)}`);
+        if (req.method === 'GET' && url.pathname === '/approvals') {
+          res.writeHead(200, approvalHttp.PAGE_HEADERS);
+          return res.end(approvalHttp.APPROVAL_PAGE);
+        }
+        const contentType = req.headers['content-type'] || '';
+        if (req.method === 'POST' && !/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
+          throw new BridgeError('INVALID_ARGUMENTS', 'Content-Type must be application/json.', 415);
+        }
+        const body = req.method === 'POST' ? await readBody(req, null) : {};
+        if (req.method === 'POST' && url.pathname === '/approvals/session') {
+          checkRateLimit(`approval-login|${clientKey(req)}`, Math.min(config.rateLimitMax, 20));
+          approvalHttp.assertSameOrigin(req);
+          if (typeof body.token !== 'string' || !body.token || body.token.length > 4096) {
+            throw new BridgeError('UNAUTHORIZED', 'A valid approver token is required.', 401);
+          }
+          let actor;
+          try { actor = await identity.authenticate(body.token); }
+          catch { throw new BridgeError('UNAUTHORIZED', 'A valid approver token is required.', 401); }
+          if (actor.mustRotate) throw new BridgeError('TOKEN_ROTATION_REQUIRED', 'Rotate this token before using the approval channel.', 403);
+          const session = await approvals.createWebSession(actor);
+          const secure = Boolean(req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https');
+          return sendJson(res, 201, { csrf_token: session.csrf_token, expires_at: session.expires_at,
+            user_id: actor.userId, role: actor.role },
+            { 'set-cookie': approvalHttp.sessionCookie(session.session_id, { secure }) });
+        }
+        const cookie = approvalHttp.parseCookies(req)[approvalHttp.COOKIE_NAME];
+        if (req.method === 'GET' && url.pathname === '/approvals/api/approvals') {
+          const actor = await approvals.validateWebSession(cookie);
+          return sendJson(res, 200, { approvals: await approvals.listApprovals(actor,
+            { status: url.searchParams.get('status') || undefined }) });
+        }
+        const decideMatch = /^\/approvals\/api\/approvals\/([^/]+)\/(decide|cancel)$/.exec(url.pathname);
+        if (req.method === 'POST' && decideMatch) {
+          approvalHttp.assertSameOrigin(req);
+          const actor = await approvals.validateWebSession(cookie, req.headers['x-csrf-token'] || '');
+          const approvalId = decodeURIComponent(decideMatch[1]);
+          const result = decideMatch[2] === 'decide'
+            ? await approvals.decideApproval(actor, approvalId,
+                { decision: body.decision, reason: body.reason, channel: 'web' })
+            : await approvals.cancelApproval(actor, approvalId);
+          return sendJson(res, 200, result);
+        }
+        if (req.method === 'POST' && url.pathname === '/approvals/logout') {
+          approvalHttp.assertSameOrigin(req);
+          await approvals.validateWebSession(cookie, req.headers['x-csrf-token'] || '');
+          await approvals.revokeWebSession(cookie);
+          return sendJson(res, 200, { revoked: true },
+            { 'set-cookie': approvalHttp.sessionCookie('', { maxAgeSeconds: 0 }) });
+        }
+        return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Unknown approval route.', 404));
+      } catch (error) {
+        const status = error?.status || 500;
+        return sendJson(res, status, { error: { type: error?.type || error?.code || 'INTERNAL_ERROR',
+          message: status >= 500 ? 'Internal server error.' : redactSecrets(error.message || 'Request failed.', [config.token]).slice(0, 500) } });
+      }
+    }
     const isAdminApi = url.pathname.startsWith('/api/v1/');
     if (!((req.method === 'POST' && ['/mcp','/oauth/start','/oauth/callback'].includes(url.pathname)) ||
           (req.method === 'DELETE' && url.pathname === '/mcp') ||
@@ -1995,7 +2199,7 @@ function createGateway(userConfig = {}) {
       }
       if (isAdminApi) {
         try {
-          const admin = await handleAdminApi(config.foundation?.identity, principal, req.method, url.pathname, body, url.searchParams);
+          const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams);
           return sendJson(res, admin.status, admin.body);
         } catch (error) {
           const status = error?.status || 500;
