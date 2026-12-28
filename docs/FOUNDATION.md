@@ -84,7 +84,7 @@ Rotation procedure:
 
 1. Add the new key and make it active while retaining the old key.
 2. Restart/redeploy so new writes use the new key.
-3. Run the repository rotation job for each tenant (`rotateSecrets`) until no
+3. Run the repository rotation method for each tenant (`rotateSecrets`, currently programmatic only — there is no operator CLI yet) until no
    non-active key IDs remain.
 4. Verify secret reads and audit integrity.
 5. Remove the old key only after backup/rollback windows expire.
@@ -113,14 +113,14 @@ substitute for database privileges or external anchoring.
 Back up PostgreSQL and master keys separately. Example logical backup:
 
 ```bash
-pg_dump --format=custom --no-owner --file=mcp-bridge.dump "$DATABASE_URL"
+node scripts/cli.js backup --physical --out ./mcp-bridge.dump  # libpq env, no password in argv
 ```
 
 Restore drill into an isolated database:
 
 ```bash
 createdb mcp_bridge_restore
-pg_restore --dbname='postgres://USER:PASSWORD@HOST/mcp_bridge_restore' --clean --if-exists mcp-bridge.dump
+DATABASE_URL=<scratch-database-url> node scripts/cli.js restore --physical --file ./mcp-bridge.dump --yes
 DATABASE_URL='postgres://USER:PASSWORD@HOST/mcp_bridge_restore' npm run migrate
 ```
 

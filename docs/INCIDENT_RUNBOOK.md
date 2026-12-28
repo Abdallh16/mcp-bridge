@@ -41,7 +41,7 @@ the audit chain is evidence, not a substitute for notes.
 
 - **Exposure:** assume every encrypted secret in the database is
   readable by whoever has both. Rotate the keyring (add new active
-  key, re-encrypt with the rotation job/CLI, then remove the old key),
+  key, re-encrypt with the repository rotation method (`rotateSecrets`; no operator CLI yet), then remove the old key),
   and rotate the underlying upstream credentials/tokens themselves —
   re-encryption does not un-leak plaintext.
 - **Loss:** encrypted secrets are unrecoverable by design. Restore the

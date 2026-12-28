@@ -1,10 +1,24 @@
-# Self-hosted mcp-bridge: gateway + PostgreSQL (+ optional Redis profile).
+# Self-hosted mcp-bridge: gateway + PostgreSQL (+ optional scaled Redis).
 # No default secrets: every credential must be supplied by the operator.
-#   cp .env.example .env   # then fill POSTGRES_PASSWORD / MCP_BRIDGE_MASTER_KEY
-#   docker compose up -d postgres
-#   docker compose run --rm gateway node scripts/cli.js migrate
-#   docker compose run --rm gateway node scripts/cli.js bootstrap --slug acme --name Acme --email owner@acme.test
-#   docker compose up -d gateway
+#
+# From scratch:
+#   cp .env.example .env
+#   # Fill the three empty values at the top of .env:
+#   #   POSTGRES_PASSWORD:      openssl rand -hex 32   (URL-safe by design)
+#   #   MCP_BRIDGE_MASTER_KEY:  openssl rand -base64 32
+#   #   REDIS_PASSWORD:         openssl rand -hex 32   (scaled profile only)
+#   docker compose up -d --build --wait
+#   docker compose run --rm gateway node scripts/cli.js bootstrap \
+#     --slug acme --name Acme --email owner@acme.test
+#
+# The gateway starts with a safe built-in config (no servers,
+# writePolicy=require_approval, dynamic servers off) so a fresh checkout
+# never restart-loops on a missing bind-mounted file. To configure shared
+# upstream servers, set MCP_BRIDGE_CONFIG_JSON in .env, or use a
+# docker-compose.override.yml that mounts your own mcp-bridge.config.json
+# and sets MCP_BRIDGE_CONFIG=/app/mcp-bridge.config.json.
+# Scaled mode: docker compose -f docker-compose.yml \
+#   -f docker-compose.scaled.yml --profile scaled up -d --build --wait
 # Terminate TLS at your reverse proxy and expose only the HTTPS URL.
 services:
   postgres:
@@ -28,6 +42,11 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     restart: unless-stopped
 
   gateway:
@@ -40,22 +59,28 @@ services:
       HOST: 0.0.0.0
       PORT: 10000
       MCP_BRIDGE_MODE: product
-      MCP_BRIDGE_CONFIG: /app/mcp-bridge.config.json
+      MCP_BRIDGE_CONFIG_JSON: '${MCP_BRIDGE_CONFIG_JSON:-{"servers":[],"policy":{"allowDynamicServers":false,"writePolicy":"require_approval"}}}'
+      # POSTGRES_PASSWORD must be URL-safe (the documented openssl -hex
+      # generation is); it is interpolated into the connection URL here.
       DATABASE_URL: postgres://${POSTGRES_USER:-mcp_bridge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-mcp_bridge}
+      MCP_BRIDGE_DATABASE_SSL: disable
       # 32-byte base64 master key. Back it up separately from the database;
       # losing it makes encrypted secrets unrecoverable.
       MCP_BRIDGE_MASTER_KEY: ${MCP_BRIDGE_MASTER_KEY:?set MCP_BRIDGE_MASTER_KEY in .env}
       MCP_BRIDGE_PUBLIC_URL: ${MCP_BRIDGE_PUBLIC_URL:-}
       MCP_BRIDGE_OAUTH_MODE: ${MCP_BRIDGE_OAUTH_MODE:-off}
       MCP_BRIDGE_AUDIT_STDOUT: "true"
-      # Scaled profile (docker compose --profile scaled up):
-      # MCP_BRIDGE_SCALING_MODE: scaled
-      # MCP_BRIDGE_REDIS_URL: redis://redis:6379/0
-    volumes:
-      - ./mcp-bridge.config.json:/app/mcp-bridge.config.json:ro
     ports:
       # Bind to loopback by default; put your TLS reverse proxy in front.
       - "127.0.0.1:${MCP_BRIDGE_HOST_PORT:-10000}:10000"
+    # Drain budget is 15s + forced close; give SIGTERM room to finish.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:10000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 6
     restart: unless-stopped
 
 volumes:

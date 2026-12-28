@@ -23,11 +23,23 @@ npm start
 curl http://127.0.0.1:10000/health
 ```
 
-Docker alternative: see `docker-compose.yml` (gateway + PostgreSQL,
-optional Redis `scaled` profile, no default secrets, loopback bind —
-terminate TLS at your reverse proxy and expose only the HTTPS URL).
-The image build was not run in Stage 7 (no Docker locally); build in CI
-before relying on it.
+Docker Compose alternative (gateway + PostgreSQL, optional scaled Redis,
+no default secrets, loopback bind — terminate TLS at your reverse proxy
+and expose only the HTTPS URL):
+
+```bash
+cp .env.example .env
+# Fill POSTGRES_PASSWORD (openssl rand -hex 32), MCP_BRIDGE_MASTER_KEY
+# (openssl rand -base64 32) and, for scaled mode, REDIS_PASSWORD.
+docker compose up -d --build --wait
+docker compose run --rm gateway node scripts/cli.js bootstrap --slug acme --name Acme --email owner@acme.test
+# Scaled: docker compose -f docker-compose.yml -f docker-compose.scaled.yml --profile scaled up -d --build --wait
+```
+
+The gateway starts with a safe built-in config (no shared servers,
+approval required). Set `MCP_BRIDGE_CONFIG_JSON` in `.env` for shared
+servers, or mount your own config via a Compose override. CI runs a
+literal Compose smoke test (`scripts/ci/verify-compose.js`).
 
 Legacy single-node mode (no PostgreSQL): `init --mode legacy`, add
 servers/users to the JSON config, `doctor`, `npm start`. Static tokens
@@ -114,8 +126,11 @@ node scripts/cli.js import --org acme --file bundle.json --dry-run
 Physical (full disaster recovery):
 
 ```bash
-node scripts/cli.js backup --physical --out ./mcp-bridge.dump   # pg_dump
+node scripts/cli.js backup --physical --out ./mcp-bridge.dump   # pg_dump 16
 node scripts/cli.js restore --physical --file ./mcp-bridge.dump --yes
+# In Compose: docker compose exec gateway node scripts/cli.js backup --physical --out /tmp/mcp-bridge.dump
+# Connection settings reach pg_dump/pg_restore via libpq PG* environment
+# variables; the database password is never placed in argv.
 node scripts/cli.js migrate && node scripts/cli.js doctor
 node scripts/cli.js audit verify
 ```

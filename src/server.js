@@ -73,7 +73,7 @@ function normalizePolicy(raw={}, label='policy') {
   return {
     readOnly: Boolean(raw.readOnly ?? raw.read_only ?? false),
     writePolicy,
-    writePolicyExplicit: rawWritePolicy !== undefined,
+    writePolicyExplicit: typeof raw.writePolicyExplicit === 'boolean' ? raw.writePolicyExplicit : rawWritePolicy !== undefined,
     allowServers: stringArray(raw.allowServers ?? raw.allow_servers, `${label}.allowServers`),
     denyServers: stringArray(raw.denyServers ?? raw.deny_servers, `${label}.denyServers`) || [],
     allowTools: stringArray(raw.allowTools ?? raw.allow_tools, `${label}.allowTools`),
@@ -1723,13 +1723,12 @@ function createGateway(userConfig = {}) {
   // Annotated reads keep working in legacy mode only; product mode never
   // trusts readOnlyHint.
   function legacyWriteAllowed(principal, definition) {
-    const a = principal.policy || config.policy;
-    const b = definition?.policy;
-    if (a.readOnly || b?.readOnly) return false;
-    if (a.writePolicyExplicit && a.writePolicy !== 'allow') return false;
-    if (b?.writePolicyExplicit && b.writePolicy !== 'allow') return false;
-    return Boolean((a.writePolicyExplicit && a.writePolicy === 'allow') ||
-      (b?.writePolicyExplicit && b.writePolicy === 'allow'));
+    // User, global and server policies are all explicit operator inputs:
+    // any explicit confirm/deny vetoes, any explicit allow permits.
+    const policies = [principal.policy, config.policy, definition?.policy].filter(Boolean);
+    if (policies.some((policy) => policy.readOnly)) return false;
+    if (policies.some((policy) => policy.writePolicyExplicit && policy.writePolicy !== 'allow')) return false;
+    return policies.some((policy) => policy.writePolicyExplicit && policy.writePolicy === 'allow');
   }
   function productWritePolicy(principal, definition, grant) {
     let policy = grant?.write_policy || 'require_approval';
