@@ -1,22 +1,42 @@
 {
+  "name": "mcp-bridge",
+  "version": "2.7.0-dx.1",
   "description": "Secure self-hosted multi-server MCP gateway with lazy tool discovery, per-user policies and OAuth",
+  "license": "MIT",
+  "private": true,
+  "main": "index.js",
+  "bin": {
+    "mcp-bridge": "scripts/cli.js",
+    "mcp-bridge-admin": "scripts/admin.js"
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "scripts/",
+    "docs/",
+    "examples/",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "mcp-bridge.config.example.json",
+    ".env.example",
+    "Dockerfile",
+    "docker-compose.yml"
+  ],
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || >=23.0.0"
   },
-  "license": "MIT",
-  "main": "index.js",
-  "name": "mcp-bridge",
-  "private": true,
   "scripts": {
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/load-test.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js; do node --check \"$f\" || exit 1; done && node --test",
+    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/cli.js && node --check scripts/load-test.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js src/admin/*.js; do node --check \"$f\" || exit 1; done && node --test",
     "migrate": "node scripts/migrate.js",
     "admin": "node scripts/admin.js",
-    "load-test": "node scripts/load-test.js"
+    "load-test": "node scripts/load-test.js",
+    "cli": "node scripts/cli.js",
+    "doctor": "node scripts/cli.js doctor"
   },
-  "version": "2.6.0-scaling.1",
   "dependencies": {
     "jose": "6.3.1",
     "oidc-provider": "9.16.4",
@@ -25,9 +45,7 @@
     "redis": "6.4.0"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "0.6.4"
-  },
-  "bin": {
-    "mcp-bridge-admin": "scripts/admin.js"
+    "@electric-sql/pglite": "0.6.4",
+    "@modelcontextprotocol/sdk": "1.32.3"
   }
 }

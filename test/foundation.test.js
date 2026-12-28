@@ -47,7 +47,7 @@ test('foundation migrations, encrypted secrets, audit chain, restart and rotatio
   let database = await openDb(dir);
   try {
     const first = await migrate(database);
-    assert.deepEqual(first.newlyApplied, [1, 2, 3, 4, 5]);
+    assert.deepEqual(first.newlyApplied, [1, 2, 3, 4, 5, 6]);
     const second = await migrate(database);
     assert.deepEqual(second.newlyApplied, []);
     assert.equal(second.version, LATEST_SCHEMA_VERSION);

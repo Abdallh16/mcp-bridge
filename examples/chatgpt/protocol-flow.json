@@ -1,0 +1,33 @@
+{
+  "note": "Illustrative JSON-RPC shapes, not a captured live ChatGPT session.",
+  "initialize": {
+    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+    "params": {
+      "protocolVersion": "2025-06-18",
+      "capabilities": {},
+      "clientInfo": { "name": "chatgpt-shaped-client", "version": "0" }
+    }
+  },
+  "tools_list": { "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} },
+  "search_tools": {
+    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+    "params": { "name": "search_tools", "arguments": { "query": "search documentation" } }
+  },
+  "call_tool_write_requires_approval": {
+    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+    "params": {
+      "name": "call_tool",
+      "arguments": { "server_id": "docs", "tool_name": "delete_doc", "arguments": { "id": "123" } }
+    }
+  },
+  "call_tool_retry_after_human_approval": {
+    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+    "params": {
+      "name": "call_tool",
+      "arguments": {
+        "server_id": "docs", "tool_name": "delete_doc", "arguments": { "id": "123" },
+        "approval_id": "<from APPROVAL_REQUIRED>", "approval_nonce": "<from APPROVAL_REQUIRED>"
+      }
+    }
+  }
+}

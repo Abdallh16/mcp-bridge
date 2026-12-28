@@ -55,7 +55,7 @@ class PGliteDatabase {
   async health() {
     const { rows } = await this.query(
       'SELECT COALESCE(MAX(version),0)::int AS version FROM schema_migrations');
-    return { ok: rows[0].version === 5, schemaVersion: rows[0].version };
+    return { ok: rows[0].version === 6, schemaVersion: rows[0].version };
   }
   async close() { await this.db.close(); }
 }

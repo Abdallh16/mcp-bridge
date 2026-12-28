@@ -256,6 +256,29 @@ class IdentityService {
       return { user: publicUser(user), membership: publicMembership(membership) };
     });
   }
+  // Stage 7 restore path: add an already-existing global user (same
+  // deployment, another tenant) as a member of the actor's tenant.
+  // Operator-only (system actor via CLI): a tenant admin using the API
+  // must not pull arbitrary existing users into their tenant by email.
+  async addExistingUserMembership(actor, { email, role = 'member' } = {}) {
+    if (!actor?.system || !actor.tenantId) {
+      fail('FORBIDDEN', 'Adding an existing user by email is an operator (CLI) action.', 403);
+    }
+    const userEmail = cleanEmail(email); const userRole = cleanRole(role);
+    return this.database.transaction(async (tx) => {
+      const user = (await tx.query('SELECT * FROM users WHERE email=$1', [userEmail])).rows[0];
+      if (!user) fail('NOT_FOUND', 'User not found.', 404);
+      if (user.status !== 'active') fail('CONFLICT', 'User is disabled.', 409);
+      const existing = await this.membershipRow(tx, actor.tenantId, user.id);
+      if (existing) return { user: publicUser(user), membership: publicMembership(existing), existing: true };
+      const membership = (await tx.query(
+        `INSERT INTO organization_memberships (tenant_id,user_id,role,invited_by) VALUES ($1,$2,$3,NULL) RETURNING *`,
+        [actor.tenantId, user.id, userRole])).rows[0];
+      await this.audit(tx, actor, actor.tenantId, 'user.membership_added', 'user', user.id,
+        { role: userRole, via: 'import' });
+      return { user: publicUser(user), membership: publicMembership(membership), existing: false };
+    });
+  }
   async listUsers(actor) {
     this.assertAdmin(actor, 'admin:users');
     const { rows } = await this.database.query(
