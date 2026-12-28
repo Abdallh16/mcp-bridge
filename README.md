@@ -11,6 +11,8 @@ MCP Bridge is a secure, self-hosted **multi-server MCP gateway**. Standard MCP c
 - Policies: server/tool allowlists and denylists (globs, `server:tool` supported), read-only mode, and write policy `allow` / `confirm` / `deny`. Tools without `readOnlyHint: true` are treated as write-capable. Confirmation is an explicit `confirm_write: true` argument after the client/user confirms; it is not a cryptographic approval.
 - OAuth for upstream servers: authorization-code + PKCE (S256), protected-resource/authorization-server metadata discovery, refresh-token grant, client-credentials grant, static Bearer/API-key headers. Tokens are held in memory only and never returned or audited; restart loses OAuth tokens and sessions.
 - Structured audit events (principal, server, tool, outcome, duration, response size, error type) to a callback, stdout, or append-only file. Arguments, headers and secrets are not logged.
+- Optional explicit egress proxy: set `MCP_BRIDGE_HTTPS_PROXY` to an operator-trusted HTTP(S) CONNECT proxy for corporate/fake-IP DNS environments. The proxy resolves public hostnames; literal/local/intranet targets remain blocked and TLS SNI/certificate identity still use the original MCP hostname. The proxy must enforce its own egress policy, especially if dynamic servers are enabled.
+- Transient upstream closes are retried up to three attempts for idempotent initialize/list/read/get requests only; `tools/call` and OAuth writes are never automatically retried.
 - Hardened transport: HTTPS-only by default, every non-global IPv4/IPv6 range blocked, mixed DNS answers rejected, DNS pinning with TLS SNI/certificate identity on the original hostname, redirect rejection, secret non-reflection, body/response/JSON/SSE limits, rate/concurrency caps, and end-to-end cancellation without abort-listener accumulation.
 
 ## Quick start
@@ -59,7 +61,7 @@ Dynamic client registration, persistent encrypted token storage, and a gateway-f
 
 ## Configuration
 
-Environment: `MCP_BRIDGE_CONFIG` or `MCP_BRIDGE_CONFIG_JSON`, `MCP_BRIDGE_USERS_JSON`, legacy `MCP_BRIDGE_TOKEN`, catalog/audit/limit variables in `.env.example`. Production refuses unauthenticated startup unless explicitly allowed for a private deployment.
+Environment: `MCP_BRIDGE_CONFIG` or `MCP_BRIDGE_CONFIG_JSON`, `MCP_BRIDGE_USERS_JSON`, legacy `MCP_BRIDGE_TOKEN`, optional `MCP_BRIDGE_HTTPS_PROXY`, catalog/audit/limit variables in `.env.example`. Production refuses unauthenticated startup unless explicitly allowed for a private deployment.
 
 Config shape: `{policy, users:[{id,token,policy}], servers:[{id,name,description,endpoint,headersEnv,oauth,timeoutMs,maxConcurrent,policy}]}`.
 
@@ -69,7 +71,7 @@ Config shape: `{policy, users:[{id,token,policy}], servers:[{id,name,description
 - Sessions, catalogs, dynamic servers and OAuth tokens are in memory. Restart disconnects them; replicas need sticky routing or an external store.
 - An authenticated user allowed dynamic servers can reach public HTTPS services on non-standard ports; keep dynamic servers off and use allowlists/egress rules for strict deployments.
 - `dns.lookup` cannot be cancelled; on abort/deadline its result is abandoned and never connected to.
-- Tests use local mock/integration MCP and OAuth servers, including local TLS/SSE. No live third-party MCP server or commercial client was tested.
+- Local tests cover mock/integration MCP and OAuth servers, TLS/SSE, CONNECT proxying, catalog concurrency and retry policy. Live compatibility was also checked with the official TypeScript MCP SDK against Microsoft Learn, Context7 and DeepWiki through an explicit egress proxy; ChatGPT, Claude Code and Cursor themselves were not live-tested.
 
 ## Development
 

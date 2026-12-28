@@ -7,6 +7,7 @@ const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const tls = require('node:tls');
+const { PassThrough } = require('node:stream');
 
 const VERSION = '2.0.0';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
@@ -175,6 +176,7 @@ function configFromEnv(env = process.env) {
     maxSseEvents: parsePositiveInt(env.MCP_BRIDGE_MAX_SSE_EVENTS, 1000, 100_000),
     cleanupIntervalMs: parsePositiveInt(env.MCP_BRIDGE_CLEANUP_INTERVAL_MS, 60_000, 3_600_000),
     protocolVersion,
+    httpsProxy: env.MCP_BRIDGE_HTTPS_PROXY || '',
   };
 }
 
@@ -280,6 +282,25 @@ function normalizeHostname(hostname) {
   return hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
 }
 
+function normalizeHttpsProxy(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'string' || raw.length > 2048) throw new Error('MCP_BRIDGE_HTTPS_PROXY is invalid.');
+  let url;
+  try { url = new URL(raw); } catch { throw new Error('MCP_BRIDGE_HTTPS_PROXY is invalid.'); }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('MCP_BRIDGE_HTTPS_PROXY must be an http(s) proxy origin.');
+  }
+  let username = '', password = '';
+  try { username = decodeURIComponent(url.username); password = decodeURIComponent(url.password); }
+  catch { throw new Error('MCP_BRIDGE_HTTPS_PROXY credentials are invalid.'); }
+  return {
+    protocol: url.protocol,
+    hostname: normalizeHostname(url.hostname),
+    port: url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80),
+    username, password,
+  };
+}
+
 async function resolveEndpoint(rawEndpoint, options) {
   if (typeof rawEndpoint !== 'string' || rawEndpoint.length === 0 || rawEndpoint.length > 2048) {
     throw new BridgeError('INVALID_ENDPOINT', 'A valid MCP endpoint URL is required.');
@@ -321,6 +342,21 @@ async function resolveEndpoint(rawEndpoint, options) {
   }
 
   const signal = options.signal;
+  if (signal?.aborted) {
+    throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+  }
+  if (options.httpsProxy && url.protocol === 'https:') {
+    // Explicit operator-configured egress proxy: the proxy resolves and
+    // connects to the public hostname (required behind fake-IP DNS and
+    // corporate egress controls). Literal/local/intranet targets remain
+    // blocked here; the trusted proxy must also enforce its egress policy.
+    if (!options.allowPrivateEndpoints) {
+      if (net.isIP(hostname) ? isBlockedIp(hostname) : !hostname.includes('.')) {
+        throw new BridgeError('INVALID_ENDPOINT', 'Private or local MCP destinations are not allowed.');
+      }
+    }
+    return { url, hostname, addresses: [{ proxy: true }], viaProxy: true };
+  }
   if (signal?.aborted) {
     throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
   }
@@ -545,6 +581,7 @@ function createGateway(userConfig = {}) {
     catalogTtlMs: 300000, maxCatalogItems: 2000, maxSearchResults: 20,
     auditEnabled: true, auditFile: '', auditLog: null,
     dnsLookup: dns.lookup,
+    httpsProxy: '',
     transportImpl: null,
     tlsCa: undefined,
     now: () => Date.now(),
@@ -554,6 +591,7 @@ function createGateway(userConfig = {}) {
   config.users = normalizeUsers(config.users);
   config.servers = normalizeServers(config.servers, {});
   config.policy = normalizePolicy(config.policy || {}, 'policy');
+  config.httpsProxy = normalizeHttpsProxy(config.httpsProxy);
   const sessions = new Map();
   const clientSessions = new Map();
   const registries = new Map();
@@ -642,87 +680,301 @@ function createGateway(userConfig = {}) {
 
   // One pinned HTTP(S) request: DNS was resolved and validated once, and the
   // socket connects to that exact address. TLS SNI and certificate identity
-  // still use the original hostname, and the Host header is preserved.
-  function pinnedRequest({ resolved, address, headers, body, signal, deadline, method = 'POST' }) {
+  // still use the original hostname, and the Host header is preserved. With
+  // an explicit egress proxy, CONNECT delegates public-host resolution to
+  // that trusted proxy, then TLS still terminates at the original hostname.
+  async function pinnedRequest({ resolved, address, headers, body, signal, deadline, method = 'POST' }) {
     if (config.transportImpl) {
       return config.transportImpl({ resolved, address, headers, body, signal, deadline, method });
     }
     const { url, hostname } = resolved;
     const isHttps = url.protocol === 'https:';
-    const transport = isHttps ? https : http;
+    const targetPort = url.port ? Number(url.port) : (isHttps ? 443 : 80);
     const hostHeader = url.port
       ? `${net.isIPv6(hostname) ? `[${hostname}]` : hostname}:${url.port}`
       : (net.isIPv6(hostname) ? `[${hostname}]` : hostname);
 
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const fail = (error) => {
-        if (!settled) {
-          settled = true;
-          reject(error);
-        }
-      };
-      const request = transport.request(
-        {
-          protocol: url.protocol,
-          host: address.address,
-          family: address.family,
-          port: url.port ? Number(url.port) : (isHttps ? 443 : 80),
-          path: `${url.pathname}${url.search}`,
-          method,
-          agent: false,
-          headers: { ...headers, host: hostHeader, ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) },
-          ...(isHttps
-            ? {
-                servername: net.isIP(hostname) ? undefined : hostname,
-                rejectUnauthorized: true,
-                ca: config.tlsCa,
-                ALPNProtocols: ['http/1.1'],
-                checkServerIdentity: (_host, cert) => tls.checkServerIdentity(hostname, cert),
-              }
-            : {}),
-        },
-        (response) => {
-          if (!settled) {
-            settled = true;
-            resolve(response);
-          }
-        }
-      );
-      const remaining = Math.max(1, deadline - Date.now());
-      const timer = setTimeout(() => {
-        const error = new Error('Remote request timed out.');
-        error.code = 'BRIDGE_TIMEOUT';
-        request.destroy(error);
-      }, remaining);
-      timer.unref?.();
-      const onAbort = () => {
-        const error = new Error('Client disconnected.');
-        error.code = 'BRIDGE_CLIENT_ABORT';
-        request.destroy(error);
-      };
-      if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener('abort', onAbort, { once: true });
+    let activeRequest = null;
+    let activeSocket = null;
+    let timer = null;
+    let onAbort = null;
+    let cleanedUp = false;
+    const cleanupTransport = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener?.('abort', onAbort);
+    };
+    const interrupt = (code, message) => {
+      const error = new Error(message);
+      error.code = code;
+      activeRequest?.destroy?.(error);
+      activeSocket?.destroy?.(error);
+    };
+    timer = setTimeout(
+      () => interrupt('BRIDGE_TIMEOUT', 'Remote request timed out.'),
+      Math.max(1, deadline - Date.now())
+    );
+    timer.unref?.();
+    if (signal) {
+      onAbort = () => interrupt('BRIDGE_CLIENT_ABORT', 'Client disconnected.');
+      if (signal.aborted) queueMicrotask(onAbort);
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    async function proxyTlsSocket() {
+      const proxy = config.httpsProxy;
+      const authority = `${net.isIPv6(hostname) ? `[${hostname}]` : hostname}:${targetPort}`;
+      const proxyTransport = proxy.protocol === 'https:' ? https : http;
+      const proxyHeaders = { host: authority, 'proxy-connection': 'keep-alive' };
+      if (proxy.username || proxy.password) {
+        proxyHeaders['proxy-authorization'] =
+          `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64')}`;
       }
-      // The timer/listener intentionally live until the request closes,
-      // not merely until headers arrive, so client abort and the overall
-      // deadline also stop a streaming response body. Cleanup is
-      // idempotent and runs on both error and close.
-      let cleanedUp = false;
-      const cleanupPinned = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        clearTimeout(timer);
-        signal?.removeEventListener?.('abort', onAbort);
-      };
-      request.on('error', (error) => {
-        cleanupPinned();
-        fail(error);
+      const tunnel = await new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+        const req = proxyTransport.request({
+          protocol: proxy.protocol,
+          host: proxy.hostname,
+          port: proxy.port,
+          method: 'CONNECT',
+          path: authority,
+          agent: false,
+          headers: proxyHeaders,
+          ...(proxy.protocol === 'https:'
+            ? { servername: net.isIP(proxy.hostname) ? undefined : proxy.hostname, rejectUnauthorized: true, ca: config.tlsCa, ALPNProtocols: ['http/1.1'] }
+            : {}),
+        });
+        activeRequest = req;
+        req.once('connect', (response, socket, head) => {
+          if (response.statusCode !== 200) {
+            socket.destroy();
+            const error = new Error('Egress proxy refused the connection.');
+            error.code = 'BRIDGE_PROXY_REFUSED';
+            return fail(error);
+          }
+          if (head?.length) socket.unshift(head);
+          if (!settled) { settled = true; resolve(socket); }
+        });
+        req.once('response', (response) => {
+          response.destroy();
+          const error = new Error('Egress proxy refused the connection.');
+          error.code = 'BRIDGE_PROXY_REFUSED';
+          fail(error);
+        });
+        req.once('error', fail);
+        req.end();
       });
-      request.on('close', cleanupPinned);
-      request.end(body || undefined);
-    });
+      activeSocket = tunnel;
+      activeRequest = null;
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        const socket = tls.connect({
+          socket: tunnel,
+          servername: net.isIP(hostname) ? undefined : hostname,
+          rejectUnauthorized: true,
+          ca: config.tlsCa,
+          ALPNProtocols: ['http/1.1'],
+          checkServerIdentity: (_host, cert) => tls.checkServerIdentity(hostname, cert),
+        });
+        activeSocket = socket;
+        socket.once('secureConnect', () => { if (!settled) { settled = true; resolve(socket); } });
+        socket.once('error', (error) => { if (!settled) { settled = true; reject(error); } });
+      });
+    }
+
+    async function proxyHttpRequest(socket) {
+      const headerLines = [
+        `${method} ${url.pathname}${url.search} HTTP/1.1`,
+        `host: ${hostHeader}`,
+        'connection: close',
+        'accept-encoding: identity',
+      ];
+      for (const [name, value] of Object.entries(headers)) {
+        const lower = name.toLowerCase();
+        if (['host', 'connection', 'content-length', 'accept-encoding', 'proxy-authorization'].includes(lower)) continue;
+        if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || /[\r\n]/.test(String(value))) {
+          throw new Error('Invalid upstream request header.');
+        }
+        headerLines.push(`${lower}: ${value}`);
+      }
+      if (body) headerLines.push(`content-length: ${Buffer.byteLength(body)}`);
+      const requestHead = `${headerLines.join('\r\n')}\r\n\r\n`;
+
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        let headerBuffer = Buffer.alloc(0);
+        let response = null;
+        let mode = null; // chunked | length | close
+        let remaining = 0;
+        let chunkState = 'size';
+        let chunkRemaining = 0;
+        let lineBuffer = Buffer.alloc(0);
+        const fail = (error) => {
+          if (!settled) { settled = true; reject(error); }
+          else response?.destroy?.(error);
+        };
+        const finishBody = () => {
+          if (response && !response.destroyed && !response.writableEnded) response.end();
+          socket.destroy();
+        };
+        const feedBody = (chunk) => {
+          if (!chunk.length || !response || response.destroyed) return;
+          if (mode === 'length') {
+            const part = chunk.subarray(0, remaining);
+            if (part.length) response.write(part);
+            remaining -= part.length;
+            if (remaining <= 0) finishBody();
+            return;
+          }
+          if (mode === 'close') { response.write(chunk); return; }
+          // Incremental chunked transfer decoding.
+          let offset = 0;
+          while (offset < chunk.length) {
+            if (chunkState === 'size' || chunkState === 'trailer') {
+              const newline = chunk.indexOf(10, offset);
+              if (newline === -1) {
+                lineBuffer = Buffer.concat([lineBuffer, chunk.subarray(offset)]);
+                if (lineBuffer.length > 8192) throw new Error('Invalid chunked upstream response.');
+                return;
+              }
+              const line = Buffer.concat([lineBuffer, chunk.subarray(offset, newline)]).toString('latin1').replace(/\r$/, '');
+              lineBuffer = Buffer.alloc(0);
+              offset = newline + 1;
+              if (chunkState === 'trailer') {
+                if (line === '') { finishBody(); return; }
+                continue;
+              }
+              const sizeText = line.split(';', 1)[0].trim();
+              if (!/^[0-9a-f]+$/i.test(sizeText)) throw new Error('Invalid chunked upstream response.');
+              chunkRemaining = Number.parseInt(sizeText, 16);
+              if (!Number.isSafeInteger(chunkRemaining) || chunkRemaining > config.maxResponseBytes) {
+                throw new Error('Invalid chunked upstream response.');
+              }
+              chunkState = chunkRemaining === 0 ? 'trailer' : 'data';
+            } else if (chunkState === 'data') {
+              const take = Math.min(chunkRemaining, chunk.length - offset);
+              if (take > 0) response.write(chunk.subarray(offset, offset + take));
+              chunkRemaining -= take;
+              offset += take;
+              if (chunkRemaining === 0) chunkState = 'crlf';
+            } else if (chunkState === 'crlf') {
+              // Consume the CRLF after chunk data, tolerating a split pair.
+              while (offset < chunk.length && (chunk[offset] === 13 || chunk[offset] === 10)) {
+                const byte = chunk[offset++];
+                if (byte === 10) { chunkState = 'size'; break; }
+              }
+              if (chunkState === 'crlf') return;
+            }
+          }
+        };
+        socket.on('data', (chunk) => {
+          try {
+            if (response) { feedBody(chunk); return; }
+            headerBuffer = Buffer.concat([headerBuffer, chunk]);
+            if (headerBuffer.length > 64 * 1024) throw new Error('Upstream response headers are too large.');
+            const split = headerBuffer.indexOf('\r\n\r\n');
+            if (split === -1) return;
+            const head = headerBuffer.subarray(0, split).toString('latin1');
+            const rest = headerBuffer.subarray(split + 4);
+            headerBuffer = Buffer.alloc(0);
+            const lines = head.split('\r\n');
+            const statusMatch = /^HTTP\/1\.[01] ([0-9]{3})(?: |$)/.exec(lines[0]);
+            if (!statusMatch) throw new Error('Invalid upstream HTTP response.');
+            const responseHeaders = {};
+            for (const line of lines.slice(1)) {
+              const colon = line.indexOf(':');
+              if (colon <= 0) throw new Error('Invalid upstream HTTP response header.');
+              const name = line.slice(0, colon).trim().toLowerCase();
+              const value = line.slice(colon + 1).trim();
+              responseHeaders[name] = responseHeaders[name] ? `${responseHeaders[name]}, ${value}` : value;
+            }
+            response = new PassThrough();
+            response.statusCode = Number(statusMatch[1]);
+            response.headers = responseHeaders;
+            const destroyResponse = response.destroy.bind(response);
+            response.destroy = (error) => { socket.destroy(error); return destroyResponse(error); };
+            activeRequest = response;
+            const transferEncoding = String(responseHeaders['transfer-encoding'] || '').toLowerCase();
+            const contentLength = Number(responseHeaders['content-length']);
+            if (transferEncoding.includes('chunked')) mode = 'chunked';
+            else if (Number.isFinite(contentLength) && contentLength >= 0) { mode = 'length'; remaining = contentLength; }
+            else mode = 'close';
+            if (!settled) { settled = true; resolve(response); }
+            if (mode === 'length' && remaining === 0) finishBody();
+            else if (rest.length) feedBody(rest);
+          } catch (error) {
+            socket.destroy(error);
+            fail(error);
+          }
+        });
+        socket.once('error', fail);
+        socket.once('close', () => {
+          cleanupTransport();
+          if (!settled) {
+            const error = new Error('Egress proxy connection closed before a response.');
+            error.code = 'BRIDGE_PROXY_CLOSED';
+            fail(error);
+          } else if (response && !response.destroyed && !response.writableEnded) {
+            if (mode === 'close') response.end();
+            else response.destroy(new Error('Upstream connection closed early.'));
+          }
+        });
+        socket.write(requestHead);
+        if (body) socket.write(body);
+      });
+    }
+
+    try {
+      if (resolved.viaProxy) {
+        const socket = await proxyTlsSocket();
+        if (signal?.aborted) {
+          socket.destroy();
+          const error = new Error('Client disconnected.');
+          error.code = 'BRIDGE_CLIENT_ABORT';
+          throw error;
+        }
+        return await proxyHttpRequest(socket);
+      }
+      const transport = isHttps ? https : http;
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+        const request = transport.request(
+          {
+            protocol: url.protocol,
+            host: address.address,
+            family: address.family,
+            port: targetPort,
+            path: `${url.pathname}${url.search}`,
+            method,
+            agent: false,
+            headers: { ...headers, host: hostHeader, ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) },
+            ...(isHttps
+              ? {
+                  servername: net.isIP(hostname) ? undefined : hostname,
+                  rejectUnauthorized: true,
+                  ca: config.tlsCa,
+                  ALPNProtocols: ['http/1.1'],
+                  checkServerIdentity: (_host, cert) => tls.checkServerIdentity(hostname, cert),
+                }
+              : {}),
+          },
+          (response) => { if (!settled) { settled = true; resolve(response); } }
+        );
+        activeRequest = request;
+        // Timer/listener live until request close, not merely headers, so
+        // abort/deadline also stop a streaming response body.
+        request.on('error', (error) => { cleanupTransport(); fail(error); });
+        request.on('close', cleanupTransport);
+        request.end(body || undefined);
+      });
+    } catch (error) {
+      cleanupTransport();
+      activeSocket?.destroy?.();
+      throw error;
+    }
   }
 
   async function readRemoteBody(response, deadline, signal) {
@@ -793,8 +1045,8 @@ function createGateway(userConfig = {}) {
     return Buffer.concat(chunks).toString('utf8');
   }
 
-  async function remoteRequest(sessionLike, payload, signal, options = {}) {
-    const deadline = Date.now() + (options.timeoutMs || sessionLike.timeoutMs || config.requestTimeoutMs);
+  async function remoteRequestOnce(sessionLike, payload, signal, options = {}) {
+    const deadline = options.deadline || Date.now() + (options.timeoutMs || sessionLike.timeoutMs || config.requestTimeoutMs);
     // Resolve and validate on every request, then pin the socket to a
     // validated address. A later DNS answer that turns private is rejected
     // before connecting, and the transport never re-resolves the hostname.
@@ -862,7 +1114,14 @@ function createGateway(userConfig = {}) {
         return { data: null, sessionId };
       }
 
-      const text = await readRemoteBody(response, deadline, signal);
+      let text;
+      try { text = await readRemoteBody(response, deadline, signal); }
+      catch (error) {
+        if (error instanceof BridgeError) throw error;
+        if (signal?.aborted) throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+        if (Date.now() >= deadline) throw new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504);
+        throw new BridgeError('CONNECT_FAILED', 'The remote MCP connection closed before a complete response.', 502);
+      }
       if (text.trim() === '') return { data: null, sessionId };
 
       const contentType = String(headerValue('content-type') || '');
@@ -894,6 +1153,26 @@ function createGateway(userConfig = {}) {
       throw new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504);
     }
     void lastConnectError;
+    throw new BridgeError('CONNECT_FAILED', 'Could not reach the remote MCP endpoint.', 502);
+  }
+
+  const RETRYABLE_REMOTE_METHODS = new Set([
+    'initialize', 'notifications/initialized', 'ping', 'tools/list',
+    'resources/list', 'resources/read', 'prompts/list', 'prompts/get',
+  ]);
+  async function remoteRequest(sessionLike, payload, signal, options = {}) {
+    const deadline = Date.now() + (options.timeoutMs || sessionLike.timeoutMs || config.requestTimeoutMs);
+    const retryable = options.method === undefined && RETRYABLE_REMOTE_METHODS.has(payload?.method);
+    for (let attempt = 0; attempt < (retryable ? 3 : 1); attempt++) {
+      try {
+        return await remoteRequestOnce(sessionLike, payload, signal, { ...options, deadline });
+      } catch (error) {
+        // Live servers/proxies occasionally close after headers. Retry idempotent
+        // requests only; never retry tools/call or OAuth writes.
+        if (!retryable || attempt > 1 || error?.type !== 'CONNECT_FAILED' || signal?.aborted || Date.now() + (attempt + 1) * 250 >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 250));
+      }
+    }
     throw new BridgeError('CONNECT_FAILED', 'Could not reach the remote MCP endpoint.', 502);
   }
 
@@ -1220,11 +1499,15 @@ function createGateway(userConfig = {}) {
     await ensureConnected(principal, state, signal);
     if (!force && state.catalog && state.catalogExpiresAt > config.now()) return state.catalog;
     const caps = state.capabilities || {};
-    const [tools, resources, prompts] = await Promise.all([
-      fetchCatalogPage(principal, state, 'tools/list', 'tools', signal).catch(e => { if (caps.tools) throw e; return []; }),
-      caps.resources ? fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : Promise.resolve([]),
-      caps.prompts ? fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : Promise.resolve([]),
-    ]);
+    // Fetch one catalog type at a time per server. Parallel catalog calls
+    // must not fail merely because an operator set maxConcurrent below 3;
+    // different servers still refresh in parallel at the registry layer.
+    const tools = await fetchCatalogPage(principal, state, 'tools/list', 'tools', signal)
+      .catch(e => { if (caps.tools) throw e; return []; });
+    const resources = caps.resources
+      ? await fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : [];
+    const prompts = caps.prompts
+      ? await fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : [];
     state.catalog = { tools, resources, prompts };
     state.catalogExpiresAt = config.now() + config.catalogTtlMs;
     return state.catalog;
@@ -1288,9 +1571,9 @@ function createGateway(userConfig = {}) {
     }
     if (name === 'manage_server') {
       const state=getState(principal,args.server_id);
-      if (args.action==='disconnect') { state.connected=false; state.upstream.sessionId=null; state.catalog=null; state.catalogExpiresAt=0; }
+      if (args.action==='disconnect') { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null; state.catalogExpiresAt=0; }
       else if (args.action==='connect') await ensureConnected(principal,state,signal);
-      else if (args.action==='reconnect') { state.connected=false; state.upstream.sessionId=null; state.catalog=null; await ensureCatalog(principal,state,signal,true); }
+      else if (args.action==='reconnect') { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null; await ensureCatalog(principal,state,signal,true); }
       else if (args.action==='refresh') await ensureCatalog(principal,state,signal,true);
       else throw new BridgeError('INVALID_ARGUMENTS','Unknown manage_server action.');
       return toolResult({ server: publicServer(principal,state) });
@@ -1356,7 +1639,7 @@ function createGateway(userConfig = {}) {
     if(typeof body.code!=='string'||!body.code||body.code.length>4096) throw new BridgeError('INVALID_ARGUMENTS','code is required.');
     const state=getState(principal,body.server_id);
     await oauthTokenRequest(state,{grant_type:'authorization_code',code:body.code,redirect_uri:state.oauth.redirectUri,code_verifier:flow.verifier},signal);
-    state.connected=false; state.upstream.sessionId=null; state.catalog=null;
+    state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null;
     return { authorized:true, server_id:body.server_id };
   }
 
