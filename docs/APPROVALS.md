@@ -66,9 +66,33 @@ For `call_tool`, after server-grant/tool-list checks:
 
 Scopes: classified reads need `mcp:read` or `mcp:call`; write, destructive
 and unknown tools need `mcp:call` + `mcp:write:request` to even request
-approval. A server-definition policy can only restrict the grant further
-(`deny` wins; explicit `confirm`/`require_approval` downgrades grant
-`allow` to approval), never loosen it.
+approval.
+
+### Policy precedence (fail-closed, both modes)
+
+All applicable layers apply cumulatively — global config policy, user /
+principal policy, server-definition policy, and (product mode) every
+applicable server grant (user, role, exact-server and wildcard). A
+restriction at any layer is never hidden by an allow at another:
+
+1. `denyTools` / `denyServers` at any layer, or exclusion from any
+   layer's `allowTools` / `allowServers` list, vetoes the call.
+2. `readOnly: true` at any layer (or the product `readonly` role) vetoes
+   write/destructive/unknown execution.
+3. Explicit write policy resolves most-restrictive-first:
+   `deny` > `confirm`/`require_approval` > `allow`, across global + user +
+   server + grants. Grant `allow` therefore never overrides a global,
+   user, server, role-grant or wildcard-grant restriction, and only ever
+   covers operator-classified `write` tools; destructive/unknown always
+   require approval (or deny).
+4. With no explicit allow anywhere, direct write execution is denied /
+   approval-gated by default.
+
+Explicitness is derived only from the presence of a `writePolicy` /
+`write_policy` value in operator config. A raw `writePolicyExplicit`
+boolean in config is ignored and cannot downgrade a present policy.
+Upstream `readOnlyHint` / `destructiveHint` are untrusted metadata in
+both modes and never authorize execution.
 
 Flow:
 
@@ -160,14 +184,20 @@ node scripts/admin.js token create --org acme --user-id <approver-uuid> \
 Legacy JSON/env mode has no database, classification, or approval
 channel, so writes are restricted instead of self-approved:
 
-- Annotated read tools (`readOnlyHint: true`) keep working in legacy mode
-  only. This residual hint trust is exactly why legacy mode is a
-  compatibility path, not the product security model.
+- Upstream annotations are not trusted in legacy mode either. A tool
+  executes as a legacy read only when the operator classified it in
+  `policy.readTools` (global, user or server policy; globs and
+  `server:tool` supported) and it carries no `destructiveHint`.
+  `readOnlyHint: true` alone — including with `destructiveHint: true` —
+  is treated as write/unknown. Upgrade note: legacy deployments that
+  relied on annotated reads must add `readTools` entries or migrate to
+  product-mode classification.
 - Write/unknown tools and legacy `call_mcp_tool` are denied by default,
   including with `confirm_write: true` (deprecated no-op, still accepted
   in the schema so old clients do not break on shape).
 - Explicitly permissive legacy mode — `writePolicy: "allow"` on the user
-  or global policy, with no explicit `confirm`/`deny` on the server —
+  or global policy, with no explicit `confirm`/`deny`/`readOnly` at any
+  layer —
   executes writes without approval. That is an operator decision for
   private single-user deployments; it is never implied by `confirm`.
 - Legacy reads (`connect_mcp`, `discover_mcp_tools`, `mcp_status`,

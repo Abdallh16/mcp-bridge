@@ -21,7 +21,8 @@
     "mcp-bridge.config.example.json",
     ".env.example",
     "Dockerfile",
-    "docker-compose.yml"
+    "docker-compose.yml",
+    "docker-compose.scaled.yml"
   ],
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || >=23.0.0"
@@ -30,7 +31,7 @@
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check:syntax": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/cli.js && node --check scripts/load-test.js && node --check scripts/security-scan.js && node --check scripts/ci/verify-integration.js && node --check scripts/ci/check-licenses.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js src/admin/*.js src/security/*.js src/lifecycle/*.js; do node --check \"$f\" || exit 1; done",
+    "check:syntax": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/cli.js && node --check scripts/load-test.js && node --check scripts/security-scan.js && node --check scripts/ci/verify-integration.js && node --check scripts/ci/check-licenses.js && node --check scripts/ci/verify-compose.js && node --check src/foundation/pg-env.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js src/admin/*.js src/security/*.js src/lifecycle/*.js; do node --check \"$f\" || exit 1; done",
     "check": "npm run check:syntax && node --test",
     "verify:integration": "node scripts/ci/verify-integration.js",
     "check:licenses": "node scripts/ci/check-licenses.js",

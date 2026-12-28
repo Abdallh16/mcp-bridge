@@ -24,7 +24,7 @@ test('standard MCP multi-server gateway: lazy discovery, policies, isolation, re
  const crm=upstream('crm',[{name:'find_customer',description:'Find customer records',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]);
  const dp=await listen(docs.server), cp=await listen(crm.server); const audit=[];
  const gw=createGateway({allowPrivateEndpoints:true,catalogTtlMs:500,auditLog:e=>audit.push(e),
-  users:[{id:'alice',token:alice,policy:{writePolicy:'confirm'}},{id:'bob',token:bob,policy:{readOnly:true,allowServers:['docs']}}],
+  users:[{id:'alice',token:alice,policy:{writePolicy:'confirm',readTools:['docs:search_docs','crm:find_customer']}},{id:'bob',token:bob,policy:{readOnly:true,allowServers:['docs']}}],
   servers:[{id:'docs',name:'Docs',endpoint:`http://127.0.0.1:${dp}/mcp`},{id:'crm',name:'CRM',endpoint:`http://127.0.0.1:${cp}/mcp`}]});
  const port=await listen(gw.server);
  try{

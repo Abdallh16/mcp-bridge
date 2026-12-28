@@ -14,11 +14,12 @@ const { egressFromEnv } = require('../tenancy/egress');
 const { LifecycleService } = require('../lifecycle/service');
 
 function foundationConfigFromEnv(env = process.env) {
-  const mode = (env.MCP_BRIDGE_MODE || (env.DATABASE_URL ? 'product' : 'legacy')).toLowerCase();
+  const hasDatabase = Boolean(env.DATABASE_URL || env.DATABASE_HOST || env.DATABASE_NAME);
+  const mode = (env.MCP_BRIDGE_MODE || (hasDatabase ? 'product' : 'legacy')).toLowerCase();
   if (!['legacy', 'product'].includes(mode)) throw new Error('MCP_BRIDGE_MODE must be legacy or product.');
   const database = databaseConfigFromEnv(env);
   const keyring = loadKeyring(env);
-  if (mode === 'product' && !database) throw new Error('DATABASE_URL is required in product mode.');
+  if (mode === 'product' && !database) throw new Error('DATABASE_URL (or DATABASE_HOST/DATABASE_NAME components) is required in product mode.');
   if (mode === 'product' && !keyring) throw new Error('A master keyring is required in product mode.');
   const approvalTtlMs = Number.parseInt(env.MCP_BRIDGE_APPROVAL_TTL_MS, 10);
   const oauth = oauthConfigFromEnv(env);

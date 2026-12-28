@@ -65,21 +65,49 @@ function stringArray(value, label) {
   if (!Array.isArray(value) || value.length > 500 || value.some(v=>typeof v!=='string'||!v||v.length>256)) throw new Error(`${label} must be an array of short strings.`);
   return [...value];
 }
+// Explicitness metadata for normalized policies. This WeakMap is the only
+// authority for whether a writePolicy was operator-supplied: raw config
+// cannot forge it (JSON has no object identity), and a normalized policy
+// can be re-normalized idempotently because the exact object is recognized.
+// A cloned/spread policy is treated as fresh raw config, so any writePolicy
+// value present on it is explicit and can only restrict, never downgrade.
+const normalizedPolicyMeta = new WeakMap();
+function policyMeta(policy) {
+  return (policy && typeof policy === 'object' && normalizedPolicyMeta.get(policy)) || null;
+}
 function normalizePolicy(raw={}, label='policy') {
   if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error(`${label} must be an object.`);
+  const trusted = policyMeta(raw);
+  const hasWritePolicy = Object.prototype.hasOwnProperty.call(raw, 'writePolicy') ||
+    Object.prototype.hasOwnProperty.call(raw, 'write_policy');
   const rawWritePolicy = raw.writePolicy ?? raw.write_policy;
   const writePolicy = rawWritePolicy === 'require_approval' ? 'confirm' : (rawWritePolicy ?? 'confirm');
   if (!['allow','confirm','deny'].includes(writePolicy)) throw new Error(`${label}.writePolicy must be allow, confirm, require_approval or deny.`);
-  return {
+  // Never trust writePolicyExplicit from raw config: presence of a
+  // writePolicy value is itself explicit. Only a previously normalized
+  // object (recognized by identity) may carry implicit-default state.
+  const writePolicyExplicit = trusted ? trusted.writePolicyExplicit : hasWritePolicy;
+  const hasDynamic = Object.prototype.hasOwnProperty.call(raw, 'allowDynamicServers') ||
+    Object.prototype.hasOwnProperty.call(raw, 'allow_dynamic_servers');
+  const policy = {
     readOnly: Boolean(raw.readOnly ?? raw.read_only ?? false),
     writePolicy,
-    writePolicyExplicit: rawWritePolicy !== undefined,
+    writePolicyExplicit,
     allowServers: stringArray(raw.allowServers ?? raw.allow_servers, `${label}.allowServers`),
     denyServers: stringArray(raw.denyServers ?? raw.deny_servers, `${label}.denyServers`) || [],
     allowTools: stringArray(raw.allowTools ?? raw.allow_tools, `${label}.allowTools`),
     denyTools: stringArray(raw.denyTools ?? raw.deny_tools, `${label}.denyTools`) || [],
+    // Operator classification for legacy reads. Upstream readOnlyHint is
+    // never sufficient by itself; a tool must be listed here (glob,
+    // server:tool supported) to execute as a read in legacy mode.
+    readTools: stringArray(raw.readTools ?? raw.read_tools, `${label}.readTools`) || [],
     allowDynamicServers: Boolean(raw.allowDynamicServers ?? raw.allow_dynamic_servers ?? false),
   };
+  normalizedPolicyMeta.set(policy, {
+    writePolicyExplicit,
+    allowDynamicExplicit: trusted ? trusted.allowDynamicExplicit : hasDynamic,
+  });
+  return policy;
 }
 function normalizeUsers(raw) {
   if (raw === undefined) return [];
@@ -1668,24 +1696,71 @@ function createGateway(userConfig = {}) {
   }
   function allowedByList(list, value) { return !list || list.some(p => globMatch(p, value)); }
   function deniedByList(list, value) { return (list || []).some(p => globMatch(p, value)); }
+  function policyLayers(principal, definition) {
+    // Global, user/principal and server policies all apply cumulatively.
+    // Dedupe by identity so a legacy token principal that reuses the global
+    // policy object is not double-counted.
+    const layers = [];
+    for (const policy of [config.policy, principal?.policy, definition?.policy]) {
+      if (policy && !layers.includes(policy)) layers.push(policy);
+    }
+    return layers;
+  }
+  function intersectAllowLists(lists) {
+    const defined = lists.filter((list) => Array.isArray(list));
+    if (!defined.length) return undefined;
+    // Keep patterns from the first list that overlap every other list;
+    // assertToolListed additionally checks the concrete tool against the
+    // merged result, and deny lists below always veto.
+    return defined[0].filter((pattern) => defined.slice(1).every((list) =>
+      list.some((other) => globMatch(other, pattern) || globMatch(pattern, other))));
+  }
   function effectivePolicy(principal, definition) {
-    const a = principal.policy || config.policy; const b = definition?.policy || normalizePolicy({});
+    const layers = policyLayers(principal, definition);
+    const explicit = layers.filter((policy) => policy.writePolicyExplicit);
     return {
-      readOnly: a.readOnly || b.readOnly,
-      writePolicy: ['deny','confirm','allow'].find(v => a.writePolicy === v || b.writePolicy === v) || 'confirm',
-      allowServers: a.allowServers, denyServers: [...(a.denyServers||[]), ...(b.denyServers||[])],
-      allowTools: a.allowTools && b.allowTools ? a.allowTools.filter(x => b.allowTools.some(y => globMatch(y,x)||globMatch(x,y))) : (a.allowTools || b.allowTools),
-      denyTools: [...(a.denyTools||[]), ...(b.denyTools||[])],
-      allowDynamicServers: a.allowDynamicServers && (definition ? true : true),
+      readOnly: layers.some((policy) => policy.readOnly),
+      // Most restrictive explicit write policy wins: deny > confirm > allow.
+      // With no explicit policy the default is confirm (fail-closed).
+      writePolicy: ['deny','confirm','allow'].find((v) =>
+        explicit.some((policy) => policy.writePolicy === v)) || 'confirm',
+      writePolicyExplicit: explicit.length > 0,
+      allowServers: intersectAllowLists(layers.map((policy) => policy.allowServers)),
+      denyServers: [...new Set(layers.flatMap((policy) => policy.denyServers || []))],
+      allowTools: intersectAllowLists(layers.map((policy) => policy.allowTools)),
+      denyTools: [...new Set(layers.flatMap((policy) => policy.denyTools || []))],
+      readTools: [...new Set(layers.flatMap((policy) => policy.readTools || []))],
+      // Dynamic servers need an explicit allow and no explicit disable at
+      // any layer; an absent/default false does not veto a user allow.
+      allowDynamicServers: layers.some((policy) => policy.allowDynamicServers) &&
+        !layers.some((policy) => policyMeta(policy)?.allowDynamicExplicit && !policy.allowDynamicServers),
     };
   }
   function grantFor(principal, definition) {
     if (!principal.tenantId) return null;
     if (definition.dynamic) return { server_id: definition.id, allowed_tools: null, denied_tools: [], write_policy: 'require_approval', unknown_tool_policy: 'require_approval', required_approvers: null };
-    const grants = principal.grants || [];
-    // Most specific wins: exact user > exact role > wildcard user > wildcard role.
-    const rank = (g) => (g.server_id === definition.id ? 0 : g.server_id === '*' ? 2 : 99) + (g.subject_type === 'user' ? 0 : 1);
-    return grants.filter((g) => rank(g) < 99).sort((a, b) => rank(a) - rank(b))[0] || null;
+    const applicable = (principal.grants || []).filter((g) =>
+      g.server_id === definition.id || g.server_id === '*');
+    if (!applicable.length) return null;
+    // Merge every applicable grant fail-closed instead of most-specific
+    // wins: a role/wildcard restriction must not vanish behind a user or
+    // exact-server allow. Deny lists union, allow lists intersect, the
+    // most restrictive write/unknown policy wins, approvers take the max.
+    const rank = { deny: 0, require_approval: 1, confirm: 1, allow: 2 };
+    const mostRestrictive = (values, fallback) => values
+      .map((v) => (v === 'confirm' ? 'require_approval' : v))
+      .filter((v) => v in rank)
+      .sort((a, b) => rank[a] - rank[b])[0] || fallback;
+    const approvers = applicable.map((g) => g.required_approvers)
+      .filter((v) => Number.isInteger(v) && v > 0);
+    return {
+      server_id: definition.id,
+      allowed_tools: intersectAllowLists(applicable.map((g) => g.allowed_tools)),
+      denied_tools: [...new Set(applicable.flatMap((g) => g.denied_tools || []))],
+      write_policy: mostRestrictive(applicable.map((g) => g.write_policy), 'require_approval'),
+      unknown_tool_policy: mostRestrictive(applicable.map((g) => g.unknown_tool_policy), 'require_approval'),
+      required_approvers: approvers.length ? Math.max(...approvers) : null,
+    };
   }
   function assertServerAllowed(principal, definition) {
     const policy = effectivePolicy(principal, definition);
@@ -1716,30 +1791,42 @@ function createGateway(userConfig = {}) {
     }
     return policy;
   }
-  // Legacy mode has no operator classification or approval channel, so
-  // writes are restricted by default: confirm_write is a deprecated no-op
-  // and only an explicit writePolicy:"allow" (permissive legacy mode, with
-  // no explicit confirm/deny on the server) executes write/unknown tools.
-  // Annotated reads keep working in legacy mode only; product mode never
-  // trusts readOnlyHint.
+  // Policy precedence (documented in docs/APPROVALS.md), fail-closed:
+  //   1. denyTools/denyServers/allow-list exclusion at any layer vetoes.
+  //   2. readOnly at any layer vetoes writes/unknown tools.
+  //   3. Explicit writePolicy deny > confirm/require_approval > allow,
+  //      across global + user + server (+ grant in product mode).
+  //   4. No explicit allow means no direct write execution.
+  // Upstream annotations are untrusted hints in both modes. Legacy mode
+  // has no approval channel or durable classification, so a tool executes
+  // as a read only when the operator classified it via policy.readTools
+  // and it carries no destructiveHint; otherwise it is a write/unknown
+  // tool governed by writePolicy. Product mode uses operator
+  // classification bound to the catalog digest instead.
   function legacyWriteAllowed(principal, definition) {
-    const a = principal.policy || config.policy;
-    const b = definition?.policy;
-    if (a.readOnly || b?.readOnly) return false;
-    if (a.writePolicyExplicit && a.writePolicy !== 'allow') return false;
-    if (b?.writePolicyExplicit && b.writePolicy !== 'allow') return false;
-    return Boolean((a.writePolicyExplicit && a.writePolicy === 'allow') ||
-      (b?.writePolicyExplicit && b.writePolicy === 'allow'));
+    const layers = policyLayers(principal, definition);
+    if (layers.some((policy) => policy.readOnly)) return false;
+    const explicit = layers.filter((policy) => policy.writePolicyExplicit);
+    if (explicit.some((policy) => policy.writePolicy !== 'allow')) return false;
+    return explicit.some((policy) => policy.writePolicy === 'allow');
+  }
+  function legacyOperatorRead(principal, definition, tool) {
+    if (tool.annotations?.destructiveHint === true) return false;
+    const key = toolKey(definition.id, tool.name);
+    return policyLayers(principal, definition).some((policy) =>
+      (policy.readTools || []).some((pattern) => globMatch(pattern, key) || globMatch(pattern, tool.name)));
   }
   function productWritePolicy(principal, definition, grant) {
-    let policy = grant?.write_policy || 'require_approval';
-    const serverPolicy = definition?.policy;
-    if (serverPolicy?.writePolicyExplicit) {
-      if (serverPolicy.writePolicy === 'deny') policy = 'deny';
-      else if (serverPolicy.writePolicy === 'confirm' && policy === 'allow') policy = 'require_approval';
-    }
-    if (principal.role === 'readonly' || principal.policy?.readOnly) policy = 'deny';
-    return policy;
+    const layers = policyLayers(principal, definition);
+    if (principal.role === 'readonly' || layers.some((policy) => policy.readOnly)) return 'deny';
+    const values = [
+      grant?.write_policy,
+      ...layers.filter((policy) => policy.writePolicyExplicit)
+        .map((policy) => (policy.writePolicy === 'confirm' ? 'require_approval' : policy.writePolicy)),
+    ].filter(Boolean);
+    if (values.includes('deny')) return 'deny';
+    if (values.includes('require_approval')) return 'require_approval';
+    return values.includes('allow') ? 'allow' : 'require_approval';
   }
   function registryFor(principal) {
     const key = registryKey(principal);
@@ -2226,7 +2313,7 @@ function createGateway(userConfig = {}) {
       description: String(tool.description||'').slice(0,1000),
       // read_only is operator classification in product mode; the upstream
       // hint is reported separately and never authorizes anything there.
-      read_only: productMode ? classification === 'read' : tool.annotations?.readOnlyHint === true,
+      read_only: productMode ? classification === 'read' : false,
       read_only_hint: tool.annotations?.readOnlyHint === true,
       destructive_hint: tool.annotations?.destructiveHint === true,
       classification, classification_stale: stale, catalog_digest: catalogDigest, score };
@@ -2279,17 +2366,22 @@ function createGateway(userConfig = {}) {
   async function callUpstreamTool(principal, state, tool, args, toolArgs, signal) {
     const policy = assertToolListed(principal, state.definition, tool);
     if (!principal.tenantId) {
-      const hintedRead = tool.annotations?.readOnlyHint === true;
-      if (!hintedRead && !legacyWriteAllowed(principal, state.definition)) {
+      // readOnlyHint/destructiveHint come from the upstream and are never
+      // authorization. Only operator readTools classification (with no
+      // destructive hint) executes as a legacy read; everything else is
+      // write/unknown and needs explicit writePolicy:"allow" with no veto.
+      const operatorRead = legacyOperatorRead(principal, state.definition, tool);
+      if (!operatorRead && !legacyWriteAllowed(principal, state.definition)) {
         throw new BridgeError('POLICY_DENIED',
-          'Legacy mode restricts write/unknown tools: confirm_write is a deprecated no-op and does not approve writes. ' +
-          'Migrate to product mode approvals, or explicitly set writePolicy:"allow" for permissive legacy mode.', 403);
+          'Legacy mode restricts write/unknown tools: confirm_write is a deprecated no-op and does not approve writes, ' +
+          'and upstream readOnlyHint is not trusted. Classify reads with policy.readTools, migrate to product mode ' +
+          'approvals, or explicitly set writePolicy:"allow" for permissive legacy mode.', 403);
       }
       await consumeQuota(principal,
-        { tool_calls: 1, cost_units: hintedRead ? 1 : 5 },
+        { tool_calls: 1, cost_units: operatorRead ? 1 : 5 },
         { serverId: state.definition.id });
       return upstreamRequest(principal, state, 'tools/call', { name: tool.name, arguments: toolArgs }, signal,
-        { byteQuotaMode: hintedRead ? 'withhold' : 'record' });
+        { byteQuotaMode: operatorRead ? 'withhold' : 'record' });
     }
     const approvals = config.foundation?.approvals;
     if (!approvals) throw new BridgeError('POLICY_DENIED', 'Approval service is unavailable; writes fail closed.', 503);

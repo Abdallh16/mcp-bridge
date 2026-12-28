@@ -200,11 +200,11 @@ async function cmdDoctor(flags) {
     check('env_local_permissions', (stat.mode & 0o077) === 0 ? 'ok' : 'warn',
       `.env.local mode ${(stat.mode & 0o777).toString(8)} (0600 recommended)`);
   }
-  const mode = process.env.MCP_BRIDGE_MODE || (process.env.DATABASE_URL ? 'product' : 'legacy');
+  const mode = process.env.MCP_BRIDGE_MODE || ((process.env.DATABASE_URL || process.env.DATABASE_HOST || process.env.DATABASE_NAME) ? 'product' : 'legacy');
   check('mode', 'ok', mode);
   if (mode === 'product') {
-    check('database_url', process.env.DATABASE_URL ? 'ok' : 'fail',
-      process.env.DATABASE_URL ? 'set (value not shown)' : 'DATABASE_URL is required in product mode');
+    check('database_url', (process.env.DATABASE_URL || process.env.DATABASE_HOST || process.env.DATABASE_NAME) ? 'ok' : 'fail',
+      (process.env.DATABASE_URL || process.env.DATABASE_HOST || process.env.DATABASE_NAME) ? 'set (value not shown)' : 'DATABASE_URL or DATABASE_HOST/DATABASE_NAME is required in product mode');
     try {
       const { loadKeyring } = require('../src/foundation/secrets');
       const keyring = loadKeyring(process.env);
@@ -441,7 +441,7 @@ async function cmdBackup(flags) {
     if (!flags.out) fail('backup --physical requires --out FILE.');
     const guidance = [
       'Physical backup = PostgreSQL dump + master keyring stored separately.',
-      'Example: pg_dump --format=custom --file=<out> "$DATABASE_URL"',
+      'The CLI passes connection settings to pg_dump via libpq environment variables, never the password in argv.',
       'Back up MCP_BRIDGE_MASTER_KEY(S) in your secret manager, never inside the dump or this repo.',
       'Also keep: mcp-bridge.config.json, .env.local (without committing), and a logical backup.',
     ];
@@ -450,13 +450,15 @@ async function cmdBackup(flags) {
       print({ ok: false, executed: false, reason: 'pg_dump not found on PATH', guidance });
       process.exit(2);
     }
-    if (!process.env.DATABASE_URL) {
-      print({ ok: false, executed: false, reason: 'DATABASE_URL is required for a physical backup', guidance });
+    const { pgEnvFromEnv } = require('../src/foundation/pg-env');
+    let pg; try { pg = pgEnvFromEnv(process.env); } catch (error) { print({ ok: false, executed: false, reason: error.message, guidance }); process.exit(2); }
+    if (!pg) {
+      print({ ok: false, executed: false, reason: 'DATABASE_URL or DATABASE_HOST/DATABASE_NAME is required for a physical backup', guidance });
       process.exit(2);
     }
     const result = spawnSync('pg_dump',
-      ['--format=custom', `--file=${flags.out}`, process.env.DATABASE_URL],
-      { stdio: 'inherit' });
+      ['--format=custom', `--file=${flags.out}`, `--dbname=${pg.database}`],
+      { stdio: 'inherit', env: pg.env });
     if (result.status !== 0) process.exit(result.status ?? 1);
     print({ ok: true, executed: true, out: flags.out, guidance });
     return;
@@ -498,8 +500,8 @@ async function cmdRestore(flags) {
   if (flags.physical) {
     const guidance = [
       'Physical restore is destructive: stop the gateway first, restore into a scratch database, verify, then cut over.',
-      'Custom-format dump: pg_restore --clean --if-exists --dbname="$DATABASE_URL" <file>',
-      'Plain SQL dump: psql "$DATABASE_URL" < <file>',
+      'Custom-format dump: this CLI runs pg_restore with libpq environment variables, never the password in argv.',
+      'Plain SQL dumps are not executed by this CLI; restore them with psql using PG* environment variables.',
       'Restore the SAME master keyring that encrypted the secrets, then run: mcp-bridge migrate && mcp-bridge doctor && mcp-bridge audit verify',
     ];
     if (!flags.file) fail('restore --physical requires --file FILE.');
@@ -509,13 +511,15 @@ async function cmdRestore(flags) {
       print({ ok: false, executed: false, reason: 'pg_restore not found on PATH', guidance });
       process.exit(2);
     }
-    if (!process.env.DATABASE_URL) {
-      print({ ok: false, executed: false, reason: 'DATABASE_URL is required for a physical restore', guidance });
+    const { pgEnvFromEnv } = require('../src/foundation/pg-env');
+    let pg; try { pg = pgEnvFromEnv(process.env); } catch (error) { print({ ok: false, executed: false, reason: error.message, guidance }); process.exit(2); }
+    if (!pg) {
+      print({ ok: false, executed: false, reason: 'DATABASE_URL or DATABASE_HOST/DATABASE_NAME is required for a physical restore', guidance });
       process.exit(2);
     }
     const result = spawnSync('pg_restore',
-      ['--clean', '--if-exists', `--dbname=${process.env.DATABASE_URL}`, flags.file],
-      { stdio: 'inherit' });
+      ['--clean', '--if-exists', `--dbname=${pg.database}`, flags.file],
+      { stdio: 'inherit', env: pg.env });
     if (result.status !== 0) process.exit(result.status ?? 1);
     print({ ok: true, executed: true, guidance });
     return;
