@@ -132,22 +132,30 @@ See [`.env.example`](.env.example) for all supported settings.
 | `MCP_BRIDGE_SESSION_TTL_MS` | `1800000` | Idle session lifetime |
 | `MCP_BRIDGE_MAX_SESSIONS` | `100` | Maximum active sessions |
 | `MCP_BRIDGE_RATE_LIMIT_WINDOW_MS` | `60000` | Rate-limit window |
-| `MCP_BRIDGE_RATE_LIMIT_MAX` | `120` | Requests per IP per window |
+| `MCP_BRIDGE_RATE_LIMIT_MAX` | `120` | Requests per IP/principal per window |
+| `MCP_BRIDGE_BODY_TIMEOUT_MS` | `10000` | Deadline for receiving a request body |
+| `MCP_BRIDGE_MAX_SESSIONS_PER_PRINCIPAL` | `100` | Maximum active sessions per authenticated principal |
+| `MCP_BRIDGE_FAILED_LOOKUP_LIMIT_MAX` | `20` | Failed connection-ID lookups per window before rate limiting |
+| `MCP_BRIDGE_MAX_CONCURRENT_REQUESTS` | `50` | Maximum concurrent gateway requests |
+| `MCP_BRIDGE_MAX_CONCURRENT_PER_CLIENT` | `10` | Maximum concurrent requests per client/principal |
+| `MCP_BRIDGE_MAX_CONNECTIONS` | `200` | Maximum open HTTP connections |
+| `MCP_BRIDGE_MAX_JSON_DEPTH` | `32` | Maximum JSON nesting depth |
+| `MCP_BRIDGE_MAX_JSON_NODES` | `20000` | Maximum JSON nodes per request/response |
+| `MCP_BRIDGE_MAX_SSE_EVENTS` | `1000` | Maximum SSE events per remote response |
 
 ## Security model
 
 - HTTPS remote endpoints only by default.
-- Localhost, `.local`, `.internal`, private, loopback, link-local, multicast, and reserved IP destinations are blocked, including hostnames that resolve to them.
-- Redirects from remote MCP endpoints are rejected.
-- Credentials embedded in endpoint URLs are rejected.
-- Session IDs are generated with `crypto.randomBytes(24)` and expire after inactivity.
-- Incoming and remote bodies are size-limited; remote calls time out.
-- Requests are rate-limited per client IP.
+- Every non-global IPv4 range is blocked (including CGNAT, documentation, benchmarking, multicast and reserved space), and IPv6 destinations must be global unicast outside the special-purpose ranges. IPv4-mapped/translated forms, NAT64, 6to4, unique-local, link-local and multicast IPv6 are blocked. Ambiguous decimal/octal/hex IPv4 URL forms are normalized by the URL parser before classification, and `localhost.`-style trailing-dot names are rejected.
+- DNS answers are validated as a whole: a mixed public+private answer is rejected. The gateway then connects to the exact validated address instead of letting the transport re-resolve the hostname, while TLS SNI, certificate identity and the `Host` header still use the original hostname. DNS is re-resolved and re-validated on every remote request, so an answer that later turns private is rejected before connecting.
+- Redirects from remote MCP endpoints are rejected, and credentials or fragments in endpoint URLs are rejected.
+- Session IDs are generated with `crypto.randomBytes(32)`, expire after inactivity, and are bound to the authenticated principal. Failed connection-ID lookups have a stricter rate limit, unknown/expired/other-owner IDs return the same error, and unauthenticated `mcp_status` listings do not include usable connection IDs. `mcp_status` returns only the endpoint origin, never its path or query.
+- Upstream error bodies and JSON-RPC error text/data are never reflected to the caller, because they can contain echoed credentials. Forwarded `authorization`/`x-api-key` values stay in session memory and are not returned or logged.
+- Incoming bodies, remote responses, JSON depth/node counts and SSE event counts are size-limited. Request-body and remote deadlines, per-IP/principal rate limits, global/per-client concurrency caps, a connection cap and periodic cleanup bound slowloris, flooding and map growth. Parallel `connect_mcp` calls reserve session slots before connecting, so they cannot race past the session limits.
+- Bearer token comparison hashes both sides before a constant-time compare.
 - Errors use a structured JSON-RPC shape with a machine-readable `error.data.type`.
 
-DNS is checked before connecting, but Node's `fetch` resolves the hostname again when it connects. A hostile DNS operator could theoretically exploit that gap with DNS rebinding. For high-risk public deployments, add egress firewall rules that block private address ranges as a second layer.
-
-Sessions are intentionally in memory. Restarting the bridge disconnects all sessions, and running multiple replicas requires sticky routing or an external session store.
+Remaining limits: the gateway has a single shared Bearer token, so everyone holding it is the same principal; put per-user authentication in front of it for multi-tenant use. Sessions are intentionally in memory, so restarting disconnects them and multiple replicas need sticky routing or an external session store. An authenticated caller can still ask the gateway to contact public HTTPS services on non-standard ports; that is inherent to a generic MCP gateway, so keep the token secret and add egress rules if your deployment needs a stricter allowlist.
 
 ## Responses
 
@@ -159,7 +167,7 @@ Remote Streamable HTTP servers may answer with either JSON or `text/event-stream
 npm run check
 ```
 
-The test suite starts a mock MCP server and covers connect/discover/call/status/disconnect, JSON and SSE responses, forwarded-header restrictions, Bearer authentication, SSRF blocking, rate limiting, and production startup rules.
+The test suite starts mock MCP servers and covers connect/discover/call/status/disconnect, JSON and SSE responses, forwarded-header restrictions, Bearer authentication, the full blocked IPv4/IPv6 range matrix, DNS-rebinding pinning, pinned TLS SNI/Host/certificate identity, secret non-reflection, session guessing/expiry/limit races, slow/oversized/deep bodies, oversized/slow upstream responses, SSE floods, concurrency caps, cleanup, rate limiting, and production startup rules.
 
 ## License
 

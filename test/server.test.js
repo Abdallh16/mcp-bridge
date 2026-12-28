@@ -120,7 +120,8 @@ test('connect, discover, call, status, and disconnect over JSON responses', asyn
 
       const status = await rpc(port, 'mcp_status');
       assert.equal(status.body.result.connections.length, 1);
-      assert.equal(status.body.result.connections[0].connection_id, connectionId);
+      // Unauthenticated listing must not hand out usable connection IDs.
+      assert.equal('connection_id' in status.body.result.connections[0], false);
 
       const one = await rpc(port, 'mcp_status', { connection_id: connectionId });
       assert.equal(one.body.result.connection.connection_id, connectionId);
