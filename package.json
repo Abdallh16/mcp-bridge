@@ -11,16 +11,18 @@
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js; do node --check \"$f\" || exit 1; done && node --test",
+    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/load-test.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js; do node --check \"$f\" || exit 1; done && node --test",
     "migrate": "node scripts/migrate.js",
-    "admin": "node scripts/admin.js"
+    "admin": "node scripts/admin.js",
+    "load-test": "node scripts/load-test.js"
   },
-  "version": "2.5.0-tenancy.1",
+  "version": "2.6.0-scaling.1",
   "dependencies": {
     "jose": "6.3.1",
     "oidc-provider": "9.16.4",
     "openid-client": "6.9.1",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "redis": "6.4.0"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.6.4"

@@ -28,13 +28,19 @@ async function main() {
   const shutdown = (signal) => {
     if (closing) return;
     closing = true;
-    console.log(`Received ${signal}; shutting down.`);
-    const force = setTimeout(() => process.exit(1), 10_000);
+    console.log(`Received ${signal}; draining.`);
+    const drainMs = config.scaling?.drainTimeoutMs || 15_000;
+    const force = setTimeout(() => process.exit(1), drainMs + 10_000);
     force.unref();
-    server.close(async () => {
-      try { await foundation.close(); process.exit(0); }
-      catch { process.exit(1); }
-    });
+    (async () => {
+      try {
+        // Readiness flips first, in-flight HTTP/upstream/jobs drain,
+        // Redis/tracer close, PostgreSQL closes last.
+        await gateway.close({ timeoutMs: drainMs });
+        await foundation.close();
+        process.exit(0);
+      } catch { process.exit(1); }
+    })();
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

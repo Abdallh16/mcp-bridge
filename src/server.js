@@ -19,8 +19,15 @@ const { EmbeddedAuthorizationServer, PAGE_HEADERS: OAUTH_PAGE_HEADERS, escapeHtm
 const { isBlockedIp, isPrivateIp, normalizeHostname, normalizeEgressProfile,
   egressFromEnv, assertEgressAllowed, connectAuthority } = require('./tenancy/egress');
 const { TenancyService, QuotaError, normalizeQuotas, quotasFromEnv } = require('./tenancy/service');
+const { scalingConfigFromEnv, normalizeScalingConfig } = require('./scaling/config');
+const { RedisStore, encryptJson, decryptJson } = require('./scaling/store');
+const { createGatewayMetrics } = require('./scaling/metrics');
+const { Tracer, parseTraceparent } = require('./scaling/tracing');
+const { CircuitBreaker } = require('./scaling/resilience');
+const { createLogger } = require('./foundation/logger');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
-const VERSION = '2.5.0-tenancy.1';
+const VERSION = '2.6.0-scaling.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -175,6 +182,7 @@ function configFromEnv(env = process.env) {
   if (production && productMode && env.MCP_BRIDGE_HTTPS_PROXY && !proxyEgressPolicyVerified) {
     throw new Error('Verify the egress proxy blocks private/metadata destinations and non-allowlisted ports (node scripts/admin.js egress verify-proxy), then set MCP_BRIDGE_PROXY_EGRESS_POLICY_VERIFIED=true.');
   }
+  const scaling = scalingConfigFromEnv(env);
   const quotas = quotasFromEnv(env, fileConfig);
   const egress = egressFromEnv(env, fileConfig);
   foundation.quotas = quotas;
@@ -218,6 +226,7 @@ function configFromEnv(env = process.env) {
     cleanupIntervalMs: parsePositiveInt(env.MCP_BRIDGE_CLEANUP_INTERVAL_MS, 60_000, 3_600_000),
     protocolVersion,
     httpsProxy: env.MCP_BRIDGE_HTTPS_PROXY || '',
+    scaling,
     oauth: foundation.oauth,
     foundation,
   };
@@ -382,6 +391,7 @@ const SECRET_PATTERNS = [
   /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*[:=]\s*[^\s,;"']+/gi,
   /\bsk-[A-Za-z0-9_-]{8,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{8,}\b/g,
+  /\b(?:postgres(?:ql)?|rediss?):\/\/[^\s/@]+(?::[^\s/@]*)?@/gi,
 ];
 
 function redactSecrets(text, knownSecrets = []) {
@@ -526,7 +536,7 @@ function createGateway(userConfig = {}) {
     auditEnabled: true, auditFile: '', auditLog: null, foundation: null, oauth: null,
     dnsLookup: dns.lookup,
     httpsProxy: '',
-    quotas: null, egress: null, proxyEgressPolicyVerified: false,
+    quotas: null, egress: null, proxyEgressPolicyVerified: false, scaling: null, logger: null,
     transportImpl: null,
     tlsCa: undefined,
     now: () => Date.now(),
@@ -565,6 +575,138 @@ function createGateway(userConfig = {}) {
         allowPrivate: config.allowPrivateEndpoints, now: config.now });
     if (config.foundation) config.foundation.tenancy = tenancy;
   }
+  // ---- Stage 6 scaling / observability ---------------------------------
+  config.scaling = normalizeScalingConfig(config.scaling || {});
+  const scaling = config.scaling;
+  const replicaId = scaling.replicaId || crypto.randomUUID();
+  const metrics = createGatewayMetrics();
+  const logger = config.logger || config.foundation?.logger || createLogger();
+  const tracer = new Tracer({
+    endpoint: scaling.traceEndpoint, headers: scaling.traceHeaders,
+    sampleRatio: scaling.traceSampleRatio, onSpan: scaling.traceOnSpan,
+    onDropped: (n = 1) => metrics.inc('tracer_dropped_spans_total', {}, n),
+  });
+  const requestContext = new AsyncLocalStorage();
+  const breakers = new Map(); // registryKey:serverId -> CircuitBreaker
+  let draining = false;
+  let inflightHttp = 0;
+  const httpSockets = new Set();
+  const inflightAborters = new Set();
+  let lastDegradeLog = 0;
+  function noteDegrade(component) {
+    metrics.inc('redis_operations_total', { op: component, outcome: 'degraded' });
+    const now = Date.now();
+    if (now - lastDegradeLog > 30_000) {
+      lastDegradeLog = now;
+      logger.warn('coordination_degraded', { component, mode: scaling.mode });
+    }
+  }
+  let store = scaling.store || null;
+  if (!store && scaling.redisUrl) {
+    store = new RedisStore({
+      url: scaling.redisUrl, prefix: scaling.redisPrefix, replicaId,
+      connectTimeoutMs: scaling.redisConnectTimeoutMs,
+      commandTimeoutMs: scaling.redisCommandTimeoutMs,
+      onEvent: (event) => {
+        metrics.set('redis_up', {}, event === 'ready' ? 1 : 0);
+        if (event === 'ready') logger.info('redis_ready', { mode: scaling.mode });
+      },
+    });
+  }
+  if (store) {
+    metrics.set('redis_up', {}, 0);
+    tenancy.store = store;
+    tenancy.bulkheadQueueMax = scaling.bulkheadQueueMax;
+    tenancy.bulkheadQueueTimeoutMs = scaling.bulkheadQueueTimeoutMs;
+    tenancy.leaseTtlMs = Math.min(600_000, config.requestTimeoutMs + 60_000);
+    tenancy.replicaId = replicaId;
+    tenancy.onDegrade = noteDegrade;
+  } else {
+    tenancy.bulkheadQueueMax = scaling.bulkheadQueueMax;
+    tenancy.bulkheadQueueTimeoutMs = scaling.bulkheadQueueTimeoutMs;
+  }
+  function breakerFor(principal, serverId) {
+    const key = `${registryKey(principal)}:server:${serverId}`;
+    let breaker = breakers.get(key);
+    if (!breaker) {
+      if (breakers.size > 10000) breakers.clear();
+      breaker = new CircuitBreaker({
+        failureThreshold: scaling.breakerFailureThreshold,
+        resetTimeoutMs: scaling.breakerResetMs, now: config.now,
+        onTransition: (state) => {
+          logger.warn('circuit_breaker_transition', { state });
+          let worst = 0;
+          for (const b of breakers.values()) {
+            worst = Math.max(worst, b.state === 'open' ? 2 : b.state === 'half_open' ? 1 : 0);
+          }
+          metrics.set('circuit_breaker_state', { scope: 'upstream' }, worst);
+        },
+      });
+      breakers.set(key, breaker);
+    }
+    return breaker;
+  }
+  async function withBreaker(principal, serverId, run) {
+    const breaker = breakerFor(principal, serverId);
+    let token;
+    try { token = breaker.acquire(); }
+    catch (error) {
+      metrics.inc('circuit_breaker_rejections_total', { scope: 'upstream' });
+      throw error;
+    }
+    try {
+      const result = await run();
+      breaker.succeed(token);
+      return result;
+    } catch (error) {
+      breaker.fail(token, error);
+      throw error;
+    }
+  }
+  function publishInvalidation(type, logicalKey) {
+    if (!store) return;
+    const keyHash = crypto.createHash('sha256').update(String(logicalKey)).digest('hex');
+    store.publish('invalidation', { type, keyHash, replicaId }).catch(() => {});
+  }
+  let storeReadyPromise = null;
+  function storeReady() {
+    if (!store) return Promise.resolve(null);
+    if (!storeReadyPromise) {
+      storeReadyPromise = (async () => {
+        await store.start();
+        metrics.set('redis_up', {}, (await store.ping()) ? 1 : 0);
+        await store.subscribe('invalidation', (message) => {
+          if (!message || message.replicaId === replicaId) return;
+          if (message.type === 'profile') {
+            for (const tenantId of tenancy.profileCache.keys()) {
+              const hash = crypto.createHash('sha256').update(String(tenantId)).digest('hex');
+              if (hash === message.keyHash) tenancy.invalidateProfile(tenantId);
+            }
+          } else if (message.type === 'session') {
+            for (const map of [sessions, clientSessions]) {
+              for (const id of map.keys()) {
+                const hash = crypto.createHash('sha256').update(String(id)).digest('hex');
+                if (hash === message.keyHash) map.delete(id);
+              }
+            }
+          } else if (message.type === 'catalog') {
+            for (const registry of registries.values()) {
+              for (const state of registry.values()) {
+                const hash = crypto.createHash('sha256').update(state.cacheKey).digest('hex');
+                if (hash === message.keyHash) {
+                  invalidateCatalog(state); state.catalogExpiresAt = 0;
+                }
+              }
+            }
+          }
+        }).catch(() => noteDegrade('subscribe'));
+        return store;
+      })().catch(() => { noteDegrade('start'); return store; });
+    }
+    return storeReadyPromise;
+  }
+  // Start coordination eagerly; requests degrade safely until it is up.
+  if (store) storeReady();
   const sessions = new Map();
   const clientSessions = new Map();
   const registries = new Map();
@@ -668,7 +810,7 @@ function createGateway(userConfig = {}) {
     return req.socket.remoteAddress || 'unknown';
   }
 
-  function checkRateLimit(key, max = config.rateLimitMax) {
+  function checkRateLimitLocal(key, max) {
     const now = config.now();
     let bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
@@ -683,7 +825,43 @@ function createGateway(userConfig = {}) {
     }
     bucket.count += 1;
     if (bucket.count > max) {
-      throw new BridgeError('RATE_LIMITED', 'Too many requests. Try again later.', 429);
+      const error = new BridgeError('RATE_LIMITED', 'Too many requests. Try again later.', 429);
+      error.retryAfterMs = Math.max(1, bucket.resetAt - now);
+      throw error;
+    }
+  }
+  // Scaled mode: fixed-window counters are shared across replicas in
+  // Redis (atomic Lua INCR+PEXPIRE). An outage degrades to the bounded
+  // per-replica limiter — still limited, never unlimited, and a denied
+  // request is denied either way.
+  async function checkRateLimit(key, max = config.rateLimitMax) {
+    const bucketClass = String(key).split('|')[0].slice(0, 32) || 'other';
+    try {
+      if (store) {
+        try {
+          const result = await store.rateLimit(key, max, config.rateLimitWindowMs);
+          metrics.inc('redis_operations_total', { op: 'rate_limit', outcome: 'ok' });
+          metrics.set('redis_up', {}, 1);
+          if (!result.allowed) {
+            const error = new BridgeError('RATE_LIMITED', 'Too many requests. Try again later.', 429);
+            error.retryAfterMs = result.retryAfterMs;
+            throw error;
+          }
+          return;
+        } catch (error) {
+          if (error?.type === 'RATE_LIMITED') throw error;
+          metrics.set('redis_up', {}, 0);
+          noteDegrade('rate_limit');
+          checkRateLimitLocal(key, max);
+          return;
+        }
+      }
+      checkRateLimitLocal(key, max);
+    } catch (error) {
+      if (error?.type === 'RATE_LIMITED') {
+        metrics.inc('rate_limit_denials_total', { bucket: bucketClass });
+      }
+      throw error;
     }
   }
 
@@ -714,6 +892,7 @@ function createGateway(userConfig = {}) {
       return await tenancy.consume(principal, amounts, { serverId });
     } catch (error) {
       if (error instanceof QuotaError) {
+        metrics.inc('quota_denials_total', { metric: error.metric || 'other' });
         audit({ event: 'quota_exceeded', principal: principal?.id,
           tenantId: principal?.tenantId, userId: principal?.userId,
           tokenId: principal?.tokenId, role: principal?.role,
@@ -1108,6 +1287,118 @@ function createGateway(userConfig = {}) {
     return Buffer.concat(chunks).toString('utf8');
   }
 
+  // Incremental upstream SSE consumption (Stage 6 backpressure): events
+  // are parsed as they arrive with per-event, total-byte, event-count
+  // and idle-drip caps, and the upstream socket is destroyed as soon as
+  // the matching JSON-RPC response arrives instead of buffering a whole
+  // (potentially endless) stream. Exactly one abort listener is held for
+  // the whole stream, as in readRemoteBody.
+  async function readRemoteSse(response, deadline, signal, expectedId) {
+    const declared = Number(response.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > config.maxResponseBytes) {
+      response.destroy?.();
+      throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP response exceeded the configured size limit.', 502);
+    }
+    if (signal?.aborted) {
+      response.destroy?.();
+      throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+    }
+    const iterator = response[Symbol.asyncIterator]
+      ? response[Symbol.asyncIterator]()
+      : (async function* () { yield Buffer.from(String(response.body ?? '')); })();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let total = 0;
+    let events = 0;
+    let onAbort;
+    let rejectInterrupted;
+    const interrupted = new Promise((_, reject) => { rejectInterrupted = reject; });
+    interrupted.catch(() => {});
+    if (signal) {
+      onAbort = () => rejectInterrupted(new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const parseBlock = (block) => {
+      const data = block.split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart()).join('\n');
+      if (!data || data === '[DONE]') return undefined;
+      events += 1;
+      if (events > config.maxSseEvents) {
+        metrics.inc('sse_events_total', { outcome: 'too_many' });
+        throw new BridgeError('REMOTE_TOOL_ERROR', 'Remote MCP returned too many SSE events.', 502);
+      }
+      let message;
+      try { message = JSON.parse(data); }
+      catch { metrics.inc('sse_events_total', { outcome: 'invalid' }); return undefined; }
+      const matched = expectedId !== undefined
+        ? message && message.id === expectedId
+        : message && (message.result !== undefined || message.error !== undefined);
+      metrics.inc('sse_events_total', { outcome: matched ? 'matched' : 'notification' });
+      return matched ? message : undefined;
+    };
+    try {
+      while (true) {
+        let timer;
+        const idleMs = Math.min(scaling.sseIdleTimeoutMs, Math.max(0, deadline - Date.now()));
+        const step = await Promise.race([
+          iterator.next(),
+          interrupted,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new BridgeError(
+              Date.now() >= deadline ? 'TIMEOUT' : 'CONNECT_FAILED',
+              Date.now() >= deadline
+                ? 'The remote MCP request timed out.'
+                : 'The remote MCP SSE stream stalled.', Date.now() >= deadline ? 504 : 502)),
+            Math.max(0, idleMs));
+            timer.unref?.();
+          }),
+        ]).finally(() => clearTimeout(timer));
+        if (step.done) break;
+        const chunk = Buffer.isBuffer(step.value) ? step.value : Buffer.from(step.value);
+        total += chunk.length;
+        if (total > config.maxResponseBytes) {
+          throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP response exceeded the configured size limit.', 502);
+        }
+        buffer += decoder.decode(chunk, { stream: true });
+        if (buffer.length > scaling.maxSseEventBytes && !/\r?\n\r?\n/.test(buffer)) {
+          throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP SSE event exceeded the configured size limit.', 502);
+        }
+        let boundary;
+        while ((boundary = /\r?\n\r?\n/.exec(buffer)) !== null) {
+          const block = buffer.slice(0, boundary.index);
+          buffer = buffer.slice(boundary.index + boundary[0].length);
+          if (Buffer.byteLength(block) > scaling.maxSseEventBytes) {
+            throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP SSE event exceeded the configured size limit.', 502);
+          }
+          const matched = parseBlock(block);
+          if (matched !== undefined) {
+            // Early termination: stop pulling from the upstream instead
+            // of draining notifications we will never use.
+            response.destroy?.();
+            try { iterator.return?.()?.catch?.(() => {}); } catch { /* already broken */ }
+            return matched;
+          }
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        const matched = parseBlock(buffer);
+        if (matched !== undefined) return matched;
+      }
+      return null;
+    } catch (error) {
+      response.destroy?.();
+      try { iterator.return?.()?.catch?.(() => {}); } catch { /* already broken */ }
+      if (error instanceof BridgeError) throw error;
+      if (signal?.aborted) throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+      if (Date.now() >= deadline) throw new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504);
+      throw new BridgeError('CONNECT_FAILED', 'The remote MCP connection closed before a complete response.', 502);
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   async function remoteRequestOnce(sessionLike, payload, signal, options = {}) {
     const deadline = options.deadline || Date.now() + (options.timeoutMs || sessionLike.timeoutMs || config.requestTimeoutMs);
     // Resolve and validate on every request, then pin the socket to a
@@ -1121,6 +1412,8 @@ function createGateway(userConfig = {}) {
       ...sessionLike.headers,
       ...(options.headers || {}),
     };
+    const traceSpan = requestContext.getStore()?.span;
+    if (traceSpan?.traceparent) headers.traceparent = traceSpan.traceparent;
     if (sessionLike.sessionId) headers['mcp-session-id'] = sessionLike.sessionId;
     if (sessionLike.protocolVersion) headers['mcp-protocol-version'] = sessionLike.protocolVersion;
     const body = options.rawBody !== undefined ? options.rawBody : JSON.stringify(payload);
@@ -1178,6 +1471,19 @@ function createGateway(userConfig = {}) {
         return { data: null, sessionId };
       }
 
+      const responseContentType = String(headerValue('content-type') || '');
+      if (responseContentType.includes('text/event-stream') &&
+          options.expectJsonRpc !== false) {
+        const data = await readRemoteSse(response, deadline, signal, payload.id);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          throw new BridgeError('REMOTE_TOOL_ERROR', 'Remote MCP returned an invalid JSON-RPC response.', 502);
+        }
+        if (payload.id !== undefined && data.id !== payload.id) {
+          throw new BridgeError('REMOTE_TOOL_ERROR', 'Remote MCP returned a mismatched JSON-RPC response.', 502);
+        }
+        assertJsonShape(data, config, 'Remote MCP response');
+        return { data, sessionId };
+      }
       let text;
       try { text = await readRemoteBody(response, deadline, signal); }
       catch (error) {
@@ -1234,7 +1540,13 @@ function createGateway(userConfig = {}) {
         // Live servers/proxies occasionally close after headers. Retry idempotent
         // requests only; never retry tools/call or OAuth writes.
         if (!retryable || attempt > 1 || error?.type !== 'CONNECT_FAILED' || signal?.aborted || Date.now() + (attempt + 1) * 250 >= deadline) throw error;
-        await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 250));
+        metrics.inc('upstream_retries_total',
+          { method_class: String(payload?.method || 'other').replace('/', '_') });
+        // Jittered backoff so a failure storm does not retry in lockstep.
+        // Only the idempotent method set above ever reaches this line;
+        // tools/call and OAuth writes are never retried.
+        const backoff = (attempt + 1) * 250 + Math.floor(Math.random() * 100);
+        await new Promise(resolve => setTimeout(resolve, backoff));
       }
     }
     throw new BridgeError('CONNECT_FAILED', 'Could not reach the remote MCP endpoint.', 502);
@@ -1344,6 +1656,24 @@ function createGateway(userConfig = {}) {
         sessions.delete(session.id);
         throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
       }
+      // Scaled mode: share the dynamic session across replicas only as an
+      // AES-256-GCM envelope (it may carry forwarded credentials). Without
+      // a session encryption key it stays local to this replica (sticky
+      // routing required); plaintext credentials never enter Redis.
+      if (store && scaling.sessionEncryptionKey) {
+        try {
+          const { egress, ...persisted } = session;
+          await store.set('dynsession', session.id,
+            encryptJson(scaling.sessionEncryptionKey, persisted, session.id),
+            config.sessionTtlMs);
+          metrics.inc('redis_operations_total', { op: 'session', outcome: 'ok' });
+        } catch {
+          sessions.delete(session.id);
+          metrics.set('redis_up', {}, 0);
+          throw new BridgeError('SCALING_UNAVAILABLE',
+            'Coordination store is temporarily unavailable.', 503);
+        }
+      }
 
       return publicSession(session);
     } finally {
@@ -1354,19 +1684,38 @@ function createGateway(userConfig = {}) {
     }
   }
 
-  function getSession(connectionId, principal, req) {
+  async function getSession(connectionId, principal, req) {
     cleanup();
-    const session = typeof connectionId === 'string' ? sessions.get(connectionId) : undefined;
+    let session = typeof connectionId === 'string' ? sessions.get(connectionId) : undefined;
+    if (!session && store && scaling.sessionEncryptionKey &&
+        typeof connectionId === 'string' && connectionId.length <= 128) {
+      try {
+        const envelope = await store.get('dynsession', connectionId);
+        const persisted = envelope
+          ? decryptJson(scaling.sessionEncryptionKey, envelope, connectionId) : null;
+        if (persisted && persisted.id === connectionId &&
+            persisted.expiresAt > config.now()) {
+          session = { ...persisted, egress: await egressProfileFor(principal) };
+          sessions.set(session.id, session);
+        }
+      } catch { noteDegrade('session'); /* fail closed below */ }
+    }
     if (!session || session.ownerId !== principal.id ||
         (session.tenantId || null) !== (principal.tenantId || null)) {
       // Stricter bucket for guessing/enumeration attempts. The error is the
       // same for unknown, expired and other-owner IDs.
-      checkRateLimit(`failed-lookup|${clientKey(req)}|${principal.id}`, config.failedLookupLimitMax);
+      await checkRateLimit(`failed-lookup|${clientKey(req)}|${principal.id}`, config.failedLookupLimitMax);
       throw new BridgeError('UNKNOWN_CONNECTION', 'Unknown or expired connection_id.', 404);
     }
     const now = config.now();
     session.lastUsedAt = new Date(now).toISOString();
     session.expiresAt = now + config.sessionTtlMs;
+    if (store && scaling.sessionEncryptionKey) {
+      const { egress, ...persisted } = session;
+      store.set('dynsession', session.id,
+        encryptJson(scaling.sessionEncryptionKey, persisted, session.id),
+        config.sessionTtlMs).catch(() => noteDegrade('session'));
+    }
     return session;
   }
 
@@ -1701,7 +2050,7 @@ function createGateway(userConfig = {}) {
     }
     throw new BridgeError('AUTH_REQUIRED', 'OAuth authorization is required for this MCP server.', 401);
   }
-  async function upstreamRequest(principal, state, method, params, signal, options = {}) {
+  async function upstreamRequestInner(principal, state, method, params, signal, options = {}) {
     assertServerAllowed(principal, state.definition);
     const maxConcurrent = state.definition.maxConcurrent || 5;
     if (state.active >= maxConcurrent) throw new BridgeError('RATE_LIMITED', 'Too many concurrent requests for this MCP server.', 429);
@@ -1709,9 +2058,10 @@ function createGateway(userConfig = {}) {
     // per-server concurrency, fail-fast (no unbounded queue).
     let releaseBulkheads;
     try {
-      releaseBulkheads = await tenancy.acquireUpstreamBulkheads(principal, state.definition.id);
+      releaseBulkheads = await tenancy.acquireUpstreamBulkheads(principal, state.definition.id, signal);
     } catch (error) {
       if (error instanceof QuotaError) {
+        metrics.inc('bulkhead_rejections_total', { scope: 'upstream' });
         const denied = new BridgeError('QUOTA_EXCEEDED', error.message, 429);
         denied.metric = error.metric; denied.retryAfterMs = error.retryAfterMs;
         throw denied;
@@ -1755,6 +2105,33 @@ function createGateway(userConfig = {}) {
       releaseBulkheads();
     }
   }
+  const METHOD_CLASSES = { 'tools/call': 'tools_call', 'tools/list': 'tools_list',
+    'resources/list': 'resources_list', 'resources/read': 'resources_read',
+    'prompts/list': 'prompts_list', 'prompts/get': 'prompts_get',
+    initialize: 'initialize', ping: 'ping' };
+  async function upstreamRequest(principal, state, method, params, signal, options = {}) {
+    const methodClass = METHOD_CLASSES[method] || 'other';
+    const parent = requestContext.getStore()?.span?.context || null;
+    const span = tracer.startSpan('mcp.upstream', {
+      parent, attributes: { 'mcp.method_class': methodClass } });
+    const started = Date.now();
+    try {
+      const result = await requestContext.run({ span }, () =>
+        withBreaker(principal, state.definition.id, () =>
+          upstreamRequestInner(principal, state, method, params, signal, options)));
+      metrics.inc('upstream_requests_total', { method_class: methodClass, outcome: 'ok' });
+      metrics.observe('upstream_request_duration_seconds', { method_class: methodClass },
+        (Date.now() - started) / 1000);
+      span.end({ outcome: 'ok' });
+      return result;
+    } catch (error) {
+      metrics.inc('upstream_requests_total', { method_class: methodClass, outcome: 'error' });
+      metrics.observe('upstream_request_duration_seconds', { method_class: methodClass },
+        (Date.now() - started) / 1000);
+      span.end({ outcome: 'error', 'error.type': error?.type || 'INTERNAL_ERROR' });
+      throw error;
+    }
+  }
   async function ensureConnected(principal, state, signal) {
     assertServerAllowed(principal, state.definition);
     if (state.connected) return state;
@@ -1767,8 +2144,10 @@ function createGateway(userConfig = {}) {
         delete baseHeaders.authorization; delete baseHeaders['x-api-key'];
       }
       const upstream = { ...state.upstream, headers: { ...baseHeaders, ...authHeaders } };
-      const initialized = await remoteRequest(upstream, { jsonrpc:'2.0', id:crypto.randomUUID(), method:'initialize', params:{ protocolVersion: config.protocolVersion, capabilities:{}, clientInfo:{name:'mcp-bridge',version:VERSION} } }, signal);
-      const result = unwrapRemote(initialized.data);
+      const { initialized, result } = await withBreaker(principal, state.definition.id, async () => {
+        const init = await remoteRequest(upstream, { jsonrpc:'2.0', id:crypto.randomUUID(), method:'initialize', params:{ protocolVersion: config.protocolVersion, capabilities:{}, clientInfo:{name:'mcp-bridge',version:VERSION} } }, signal);
+        return { initialized: init, result: unwrapRemote(init.data) };
+      });
       state.upstream.sessionId = initialized.sessionId;
       state.upstream.protocolVersion = typeof result?.protocolVersion === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(result.protocolVersion) ? result.protocolVersion : config.protocolVersion;
       state.serverInfo = capStoredJson(result?.serverInfo); state.capabilities = capStoredJson(result?.capabilities) || {};
@@ -1790,29 +2169,116 @@ function createGateway(userConfig = {}) {
     }
     return items;
   }
+  function catalogCacheKey(state) {
+    // Tenant/user/server scoped (state.cacheKey) plus endpoint origin, so
+    // a repointed server never serves another origin's catalog.
+    return `${state.cacheKey}:origin:${serverOrigin(state) || 'invalid'}`;
+  }
+  function validCatalog(value) {
+    return value && Array.isArray(value.tools) && Array.isArray(value.resources) &&
+      Array.isArray(value.prompts) &&
+      value.tools.length <= config.maxCatalogItems &&
+      value.resources.length <= config.maxCatalogItems &&
+      value.prompts.length <= config.maxCatalogItems;
+  }
+  async function readSharedCatalog(state) {
+    if (!store) return null;
+    try {
+      const cached = await store.get('catalog', catalogCacheKey(state));
+      if (validCatalog(cached?.catalog) && cached.expiresAt > config.now()) {
+        metrics.inc('cache_operations_total', { result: 'hit' });
+        return cached;
+      }
+      metrics.inc('cache_operations_total', { result: 'miss' });
+      return null;
+    } catch {
+      metrics.inc('cache_operations_total', { result: 'error' });
+      noteDegrade('catalog_cache');
+      return null;
+    }
+  }
+  function invalidateCatalog(state, { publish = true } = {}) {
+    state.catalog = null;
+    state.catalogExpiresAt = 0;
+    if (store) {
+      store.del('catalog', catalogCacheKey(state)).catch(() => noteDegrade('catalog_cache'));
+      if (publish) publishInvalidation('catalog', state.cacheKey);
+    }
+  }
   async function ensureCatalog(principal, state, signal, force=false) {
     await ensureConnected(principal, state, signal);
-    if (!force && state.catalog && state.catalogExpiresAt > config.now()) return state.catalog;
+    if (!force && state.catalog && state.catalogExpiresAt > config.now()) {
+      metrics.inc('cache_operations_total', { result: 'local_hit' });
+      return state.catalog;
+    }
     // Single-flight per tenant/user/server cache key: concurrent searches
     // share one refresh instead of stampeding the upstream, and only the
-    // actual refresh consumes catalog quota.
+    // actual refresh consumes catalog quota. In scaled mode the catalog
+    // itself and the refresh lock are shared across replicas via Redis;
+    // a lock loser polls the shared cache briefly, then falls back to a
+    // bulkhead-bounded local fetch rather than hanging.
     if (state.catalogRefreshing) return state.catalogRefreshing;
     state.catalogRefreshing = (async () => {
-      await consumeQuota(principal, { catalog_refreshes: 1, cost_units: 5 },
-        { serverId: state.definition.id });
-      const caps = state.capabilities || {};
-      // Fetch one catalog type at a time per server. Parallel catalog calls
-      // must not fail merely because an operator set maxConcurrent below 3;
-      // different servers still refresh in parallel at the registry layer.
-      const tools = await fetchCatalogPage(principal, state, 'tools/list', 'tools', signal)
-        .catch(e => { if (caps.tools) throw e; return []; });
-      const resources = caps.resources
-        ? await fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : [];
-      const prompts = caps.prompts
-        ? await fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : [];
-      state.catalog = { tools, resources, prompts };
-      state.catalogExpiresAt = config.now() + config.catalogTtlMs;
-      return state.catalog;
+      if (!force) {
+        const shared = await readSharedCatalog(state);
+        if (shared) {
+          state.catalog = shared.catalog;
+          state.catalogExpiresAt = shared.expiresAt;
+          return shared.catalog;
+        }
+      }
+      let lockToken = null;
+      if (store) {
+        try {
+          lockToken = await store.acquireLock(`catalog:${catalogCacheKey(state)}`,
+            Math.min(120_000, config.requestTimeoutMs * 3 + 10_000));
+          if (!lockToken && !force) {
+            for (let i = 0; i < 20 && !signal?.aborted; i++) {
+              await new Promise((r) => setTimeout(r, 100));
+              const shared = await readSharedCatalog(state);
+              if (shared) {
+                state.catalog = shared.catalog;
+                state.catalogExpiresAt = shared.expiresAt;
+                return shared.catalog;
+              }
+            }
+          }
+        } catch { noteDegrade('catalog_lock'); }
+      }
+      try {
+        await consumeQuota(principal, { catalog_refreshes: 1, cost_units: 5 },
+          { serverId: state.definition.id });
+        const caps = state.capabilities || {};
+        // Fetch one catalog type at a time per server. Parallel catalog calls
+        // must not fail merely because an operator set maxConcurrent below 3;
+        // different servers still refresh in parallel at the registry layer.
+        const tools = await fetchCatalogPage(principal, state, 'tools/list', 'tools', signal)
+          .catch(e => { if (caps.tools) throw e; return []; });
+        const resources = caps.resources
+          ? await fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : [];
+        const prompts = caps.prompts
+          ? await fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : [];
+        const catalog = { tools, resources, prompts };
+        state.catalog = catalog;
+        state.catalogExpiresAt = config.now() + config.catalogTtlMs;
+        if (store) {
+          try {
+            await store.set('catalog', catalogCacheKey(state),
+              { catalog, expiresAt: state.catalogExpiresAt },
+              config.catalogTtlMs);
+            metrics.inc('cache_operations_total', { result: 'store' });
+          } catch { noteDegrade('catalog_cache'); }
+        }
+        // Return the captured catalog: a pub/sub invalidation landing
+        // during the store write may clear state.catalog, and callers
+        // must never receive null from a successful refresh.
+        return catalog;
+      } finally {
+        if (store && lockToken) {
+          store.releaseLock(`catalog:${catalogCacheKey(state)}`, lockToken)
+            .catch(() => {});
+        }
+      }
     })().finally(() => { state.catalogRefreshing = null; });
     return state.catalogRefreshing;
   }
@@ -1867,7 +2333,7 @@ function createGateway(userConfig = {}) {
   function toolResult(value) {
     return { content: [{ type:'text', text: JSON.stringify(value) }], structuredContent: value, isError:false };
   }
-  const DEFINITE_EXECUTION_FAILURES = new Set(['POLICY_DENIED','FORBIDDEN','RATE_LIMITED',
+  const DEFINITE_EXECUTION_FAILURES = new Set(['POLICY_DENIED','FORBIDDEN','RATE_LIMITED','CIRCUIT_OPEN','SCALING_UNAVAILABLE',
     'QUOTA_EXCEEDED','EGRESS_DENIED',
     'AUTH_REQUIRED','INVALID_ARGUMENTS','INVALID_ENDPOINT','UNKNOWN_TOOL','UNKNOWN_SERVER','REMOTE_TOOL_ERROR']);
   async function executeTracked(principal, state, tool, toolArgs, signal, execution, begin, classification = 'unknown') {
@@ -2074,9 +2540,9 @@ function createGateway(userConfig = {}) {
     }
     if (name === 'manage_server') {
       const state=getState(principal,args.server_id);
-      if (args.action==='disconnect') { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null; state.catalogExpiresAt=0; }
+      if (args.action==='disconnect') { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; invalidateCatalog(state); }
       else if (args.action==='connect') await ensureConnected(principal,state,signal);
-      else if (args.action==='reconnect') { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null; await ensureCatalog(principal,state,signal,true); }
+      else if (args.action==='reconnect') { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; invalidateCatalog(state); await ensureCatalog(principal,state,signal,true); }
       else if (args.action==='refresh') await ensureCatalog(principal,state,signal,true);
       else throw new BridgeError('INVALID_ARGUMENTS','Unknown manage_server action.');
       return toolResult({ server: publicServer(principal,state) });
@@ -2185,7 +2651,7 @@ function createGateway(userConfig = {}) {
       const result = await config.foundation.vault.completeFlow({
         state: body.state, code: body.code, iss: body.iss, principal, signal });
       const state = registryFor(principal).get(result.server_id);
-      if (state) { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null; }
+      if (state) { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; invalidateCatalog(state); }
       return result;
     }
     const flow=oauthFlows.get(body.state);
@@ -2194,7 +2660,7 @@ function createGateway(userConfig = {}) {
     if(typeof body.code!=='string'||!body.code||body.code.length>4096) throw new BridgeError('INVALID_ARGUMENTS','code is required.');
     const state=getState(principal,body.server_id);
     await oauthTokenRequest(state,{grant_type:'authorization_code',code:body.code,redirect_uri:state.oauth.redirectUri,code_verifier:flow.verifier},signal);
-    state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null;
+    state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; invalidateCatalog(state);
     return { authorized:true, server_id:body.server_id };
   }
 
@@ -2220,7 +2686,20 @@ function createGateway(userConfig = {}) {
         id=(await config.foundation.identity.createGatewaySession(principal,{protocolVersion,ttlMs:config.sessionTtlMs})).session_id;
       } else {
         id=crypto.randomBytes(32).toString('base64url'); const now=config.now();
-        clientSessions.set(id,{id,ownerId:principal.id,protocolVersion,initialized:false,createdAt:now,expiresAt:now+config.sessionTtlMs,clientInfo:capStoredJson(params.clientInfo)});
+        const record={id,ownerId:principal.id,protocolVersion,initialized:false,createdAt:now,expiresAt:now+config.sessionTtlMs,clientInfo:capStoredJson(params.clientInfo)};
+        clientSessions.set(id,record);
+        if (store) {
+          // No credentials in this record; the key is hashed in the store.
+          // A coordination outage fails session creation closed (503)
+          // rather than minting a session other replicas cannot validate.
+          try { await store.set('clientsession', id, record, config.sessionTtlMs); }
+          catch {
+            clientSessions.delete(id);
+            metrics.set('redis_up', {}, 0);
+            throw new BridgeError('SCALING_UNAVAILABLE',
+              'Coordination store is temporarily unavailable.', 503);
+          }
+        }
       }
       return { result:{protocolVersion,capabilities:{tools:{listChanged:false},resources:{},prompts:{}},serverInfo:{name:'mcp-bridge',version:VERSION},instructions:'Use list_servers and search_tools first; describe_tool before call_tool. Write, destructive and unclassified tools require human approval in product mode; confirm_write never approves anything.'}, headers:{'mcp-session-id':id} };
     }
@@ -2236,12 +2715,34 @@ function createGateway(userConfig = {}) {
       if(version&&session.protocol_version&&version!==session.protocol_version) throw new BridgeError('INVALID_ARGUMENTS','MCP protocol version does not match the session.',400);
     } else if (sessionId) {
       session=clientSessions.get(sessionId);
+      if (!session && store && typeof sessionId === 'string' && sessionId.length <= 128) {
+        try {
+          const record = await store.get('clientsession', sessionId);
+          if (record && record.id === sessionId) {
+            session = record;
+            clientSessions.set(sessionId, session);
+          }
+        } catch { noteDegrade('session'); /* fail closed below */ }
+      }
       if(!session||session.ownerId!==principal.id||session.expiresAt<=config.now()) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
       const version=req.headers['mcp-protocol-version'];
       if(version&&version!==session.protocolVersion) throw new BridgeError('INVALID_ARGUMENTS','MCP protocol version does not match the session.',400);
       session.expiresAt=config.now()+config.sessionTtlMs;
+      if (store) {
+        store.set('clientsession', sessionId, session, config.sessionTtlMs)
+          .catch(() => noteDegrade('session'));
+      }
     }
-    if (method==='notifications/initialized') { if(session) session.initialized=true; return {notification:true}; }
+    if (method==='notifications/initialized') {
+      if(session) {
+        session.initialized=true;
+        if (store && session.ownerId && session.id) {
+          store.set('clientsession', session.id, session, config.sessionTtlMs)
+            .catch(() => noteDegrade('session'));
+        }
+      }
+      return {notification:true};
+    }
     if (method==='notifications/cancelled') return {notification:true};
     if (method==='ping') return {result:{}};
     if (method==='tools/list') return {result:{tools:META_TOOLS}};
@@ -2275,7 +2776,7 @@ function createGateway(userConfig = {}) {
       case 'connect_mcp':
         return connect(params, principal, signal);
       case 'discover_mcp_tools': {
-        const session = getSession(params.connection_id, principal, req);
+        const session = await getSession(params.connection_id, principal, req);
         const remoteParams = {};
         if (params.cursor !== undefined) {
           if (typeof params.cursor !== 'string' || params.cursor.length > 4096) {
@@ -2293,7 +2794,7 @@ function createGateway(userConfig = {}) {
         return unwrapRemote(response.data);
       }
       case 'call_mcp_tool': {
-        const session = getSession(params.connection_id, principal, req);
+        const session = await getSession(params.connection_id, principal, req);
         if (typeof params.tool_name !== 'string' || params.tool_name.length === 0 || params.tool_name.length > 256) {
           throw new BridgeError('INVALID_ARGUMENTS', 'tool_name is required.');
         }
@@ -2314,7 +2815,7 @@ function createGateway(userConfig = {}) {
       case 'mcp_status': {
         cleanup();
         if (params.connection_id !== undefined) {
-          return { connection: publicSession(getSession(params.connection_id, principal, req)) };
+          return { connection: publicSession(await getSession(params.connection_id, principal, req)) };
         }
         const owned = [...sessions.values()].filter((session) => session.ownerId === principal.id);
         return {
@@ -2326,8 +2827,12 @@ function createGateway(userConfig = {}) {
         };
       }
       case 'disconnect_mcp': {
-        const session = getSession(params.connection_id, principal, req);
+        const session = await getSession(params.connection_id, principal, req);
         sessions.delete(session.id);
+        if (store) {
+          await store.del('dynsession', session.id).catch(() => noteDegrade('session'));
+          publishInvalidation('session', session.id);
+        }
         return { disconnected: true, connection_id: session.id };
       }
       default:
@@ -2337,13 +2842,47 @@ function createGateway(userConfig = {}) {
 
   function sendJson(res, status, body, extraHeaders = {}) {
     if (res.destroyed || res.writableEnded) return;
+    const payload = Buffer.from(JSON.stringify(body));
     res.writeHead(status, {
       'content-type': 'application/json; charset=utf-8',
+      'content-length': payload.length,
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
       ...extraHeaders,
     });
-    res.end(JSON.stringify(body));
+    // Slow-consumer backpressure: large results are written in bounded
+    // chunks and we wait for 'drain' instead of buffering the whole
+    // payload in the socket; a disconnect stops the writer immediately.
+    if (payload.length <= 65536) { res.end(payload); return; }
+    let offset = 0;
+    const writeNext = () => {
+      while (offset < payload.length) {
+        if (res.destroyed || res.writableEnded) return;
+        const chunk = payload.subarray(offset, offset + 65536);
+        offset += chunk.length;
+        if (!res.write(chunk)) {
+          res.once('drain', writeNext);
+          return;
+        }
+      }
+      res.end();
+    };
+    writeNext();
+  }
+  function routeClass(pathname) {
+    if (pathname === '/mcp') return 'mcp';
+    if (pathname.startsWith('/health')) return 'health';
+    if (pathname === '/metrics') return 'metrics';
+    if (pathname.startsWith('/api/v1/')) return 'admin_api';
+    if (pathname.startsWith('/approvals')) return 'approvals';
+    if (pathname.startsWith('/oauth/') || pathname.startsWith('/.well-known/') ||
+        ['/auth', '/token', '/jwks', '/me', '/reg'].includes(pathname) ||
+        pathname.startsWith('/interaction/') || pathname.startsWith('/token/')) return 'oauth';
+    return 'other';
+  }
+  function isLoopback(req) {
+    const address = req.socket.remoteAddress || '';
+    return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
   }
 
   function sendRpcError(res, id, error) {
@@ -2442,23 +2981,53 @@ function createGateway(userConfig = {}) {
     return parsed;
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handleHttpRequest(req, res) {
     let url;
     try {
       url = new URL(req.url || '/', 'http://localhost');
     } catch {
       return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Use POST /mcp or GET /health.', 404));
     }
+    if (req.method === 'GET' && url.pathname === '/metrics') {
+      if (!scaling.metricsEnabled) {
+        return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Metrics are disabled.', 404));
+      }
+      // Metrics reveal operational shape, so they are loopback-only by
+      // default; behind a proxy set MCP_BRIDGE_METRICS_TOKEN and scrape
+      // with it (loopback then no longer suffices on its own).
+      const presented = /^Bearer[ \t]+([^\s]+)$/i.exec(req.headers.authorization || '')?.[1] || '';
+      const tokenOk = scaling.metricsToken &&
+        timingSafeEqual(presented, scaling.metricsToken);
+      if (scaling.metricsToken ? !tokenOk : !isLoopback(req)) {
+        return sendRpcError(res, null, new BridgeError('UNAUTHORIZED', 'Metrics access is restricted.', 401));
+      }
+      try {
+        await checkRateLimit(`metrics|${clientKey(req)}`, Math.max(config.rateLimitMax, 600));
+      } catch (error) { return sendRpcError(res, null, error); }
+      metrics.set('http_inflight_requests', {}, inflightHttp);
+      metrics.set('draining', {}, draining ? 1 : 0);
+      const body = metrics.render();
+      res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+        'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+      return res.end(body);
+    }
     if (req.method === 'GET' && ['/health', '/health/live', '/health/ready'].includes(url.pathname)) {
       try {
-        checkRateLimit(`health|${clientKey(req)}`, Math.max(config.rateLimitMax, 600));
+        await checkRateLimit(`health|${clientKey(req)}`, Math.max(config.rateLimitMax, 600));
       } catch (error) {
         return sendRpcError(res, null, error);
       }
-      if (url.pathname === '/health/ready' && config.foundation) {
-        const readiness = await config.foundation.readiness();
-        return sendJson(res, readiness.ok ? 200 : 503, {
-          ok: readiness.ok, service: 'mcp-bridge', version: VERSION, ...readiness,
+      if (url.pathname === '/health/ready') {
+        const readiness = config.foundation
+          ? await config.foundation.readiness()
+          : { ok: true, mode: 'legacy', database: 'not_configured' };
+        let redisState = 'not_configured';
+        if (store) redisState = (await store.ping()) ? 'ok' : 'degraded';
+        const ok = readiness.ok && !draining &&
+          !(scaling.redisRequired && redisState === 'degraded');
+        return sendJson(res, ok ? 200 : 503, {
+          ok, service: 'mcp-bridge', version: VERSION, ...readiness,
+          scaling_mode: scaling.mode, redis: redisState, draining,
         });
       }
       return sendJson(res, 200, {
@@ -2466,8 +3035,15 @@ function createGateway(userConfig = {}) {
         service: 'mcp-bridge',
         version: VERSION,
         mode: config.foundation?.mode || 'legacy',
+        scaling_mode: scaling.mode,
+        draining,
         auth_required: Boolean(config.foundation?.mode === 'product' || config.token || config.users.length),
       });
+    }
+    if (draining) {
+      const error = new BridgeError('DRAINING', 'Server is shutting down; retry on another replica.', 503);
+      error.retryAfterMs = 1000;
+      return sendRpcError(res, null, error);
     }
     if (req.method === 'GET' && url.pathname === '/mcp') {
       return sendJson(res,405,{jsonrpc:'2.0',id:null,error:{code:-32000,message:'Server-initiated SSE streams are not offered; use POST /mcp.',data:{type:'METHOD_NOT_ALLOWED'}}},{allow:'POST, DELETE'});
@@ -2523,7 +3099,7 @@ function createGateway(userConfig = {}) {
     const interactionMatch = /^\/interaction\/([^/]+)$/.exec(url.pathname);
     if (interactionMatch && embeddedAuthServer) {
       try {
-        checkRateLimit(`oauth-interaction|${clientKey(req)}`, Math.min(config.rateLimitMax, 60));
+        await checkRateLimit(`oauth-interaction|${clientKey(req)}`, Math.min(config.rateLimitMax, 60));
         return await embeddedAuthServer.handleInteraction(req, res,
           decodeURIComponent(interactionMatch[1]), { readFormBody, secure: secureCookie });
       } catch (error) {
@@ -2538,9 +3114,9 @@ function createGateway(userConfig = {}) {
          url.pathname.startsWith('/auth/'))) {
       try {
         if (url.pathname === '/reg') {
-          checkRateLimit(`oauth-registration|${clientKey(req)}`, Math.min(config.rateLimitMax, 10));
+          await checkRateLimit(`oauth-registration|${clientKey(req)}`, Math.min(config.rateLimitMax, 10));
         }
-        checkRateLimit(`oauth-provider|${clientKey(req)}`, Math.max(config.rateLimitMax, 300));
+        await checkRateLimit(`oauth-provider|${clientKey(req)}`, Math.max(config.rateLimitMax, 300));
         await oauthReady();
         return embeddedAuthServer.callback(req, res);
       } catch (error) {
@@ -2555,7 +3131,7 @@ function createGateway(userConfig = {}) {
         return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Upstream OAuth browser flow is available in product mode only.', 404));
       }
       try {
-        checkRateLimit(`oauth-upstream|${clientKey(req)}`, Math.min(config.rateLimitMax, 60));
+        await checkRateLimit(`oauth-upstream|${clientKey(req)}`, Math.min(config.rateLimitMax, 60));
         if (req.method === 'GET' && url.pathname === '/oauth/upstream/start') {
           const serverId = url.searchParams.get('server_id') || '';
           const csrf = crypto.randomBytes(32).toString('base64url');
@@ -2615,7 +3191,7 @@ are stored encrypted and are never shared with other users.</p>
           const registry = registries.get(
             `tenant:${result.tenant_id}:user:${result.user_id}`);
           const state = registry?.get(result.server_id);
-          if (state) { state.connected = false; state.upstream.sessionId = null; state.catalog = null; }
+          if (state) { state.connected = false; state.upstream.sessionId = null; invalidateCatalog(state); }
           res.writeHead(200, { ...OAUTH_PAGE_HEADERS,
             'set-cookie': `mcp_bridge_upstream_flow=; HttpOnly; SameSite=Lax; Path=/oauth/upstream; Max-Age=0${secureCookie ? '; Secure' : ''}` });
           return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -2641,7 +3217,7 @@ account. You can close this tab.</p></body></html>`);
         return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Approval web channel is available in product mode only.', 404));
       }
       try {
-        checkRateLimit(`approvals|${clientKey(req)}`);
+        await checkRateLimit(`approvals|${clientKey(req)}`);
         if (req.method === 'GET' && url.pathname === '/approvals') {
           res.writeHead(200, approvalHttp.PAGE_HEADERS);
           return res.end(approvalHttp.APPROVAL_PAGE);
@@ -2652,7 +3228,7 @@ account. You can close this tab.</p></body></html>`);
         }
         const body = req.method === 'POST' ? await readBody(req, null) : {};
         if (req.method === 'POST' && url.pathname === '/approvals/session') {
-          checkRateLimit(`approval-login|${clientKey(req)}`, Math.min(config.rateLimitMax, 20));
+          await checkRateLimit(`approval-login|${clientKey(req)}`, Math.min(config.rateLimitMax, 20));
           approvalHttp.assertSameOrigin(req);
           if (typeof body.token !== 'string' || !body.token || body.token.length > 4096) {
             throw new BridgeError('UNAUTHORIZED', 'A valid approver token is required.', 401);
@@ -2709,22 +3285,27 @@ account. You can close this tab.</p></body></html>`);
     let rpcId = null;
     let releaseConcurrency = null;
     const abortController = new AbortController();
+    inflightAborters.add(abortController);
     res.on('close', () => {
+      inflightAborters.delete(abortController);
       if (!res.writableEnded) abortController.abort();
     });
     try {
-      checkRateLimit(`ip|${clientKey(req)}`);
+      await checkRateLimit(`ip|${clientKey(req)}`);
       const principal = await principalFor(req);
-      checkRateLimit(`principal|${clientKey(req)}|${principal.id}`);
+      await checkRateLimit(`principal|${clientKey(req)}|${principal.id}`);
       await consumeQuota(principal, { requests: 1, cost_units: 1 });
       releaseConcurrency = acquireConcurrency(req, principal);
       if (principal.tenantId) {
         const profile = await tenancy.profileFor(principal.tenantId);
         let releaseTenant;
         try {
-          releaseTenant = tenancy.acquireBulkhead(
-            `http-tenant:${principal.tenantId}`, profile.quotas.concurrency.tenant);
+          releaseTenant = await tenancy.acquireBulkhead(
+            `http-tenant:${principal.tenantId}`, profile.quotas.concurrency.tenant,
+            'concurrency', abortController.signal);
         } catch (error) {
+          if (error?.type === 'CLIENT_ABORTED') throw error;
+          metrics.inc('bulkhead_rejections_total', { scope: 'http_tenant' });
           const denied = new BridgeError('QUOTA_EXCEEDED', error.message, 429);
           denied.metric = 'concurrency'; denied.retryAfterMs = error.retryAfterMs;
           throw denied;
@@ -2770,9 +3351,19 @@ account. You can close this tab.</p></body></html>`);
           try { await config.foundation.identity.revokeGatewaySession(principal, sessionId); }
           catch (error) { throw new BridgeError(error.type||'UNKNOWN_SESSION', error.message, error.status||404); }
         } else {
-          const session=sessionId&&clientSessions.get(sessionId);
+          let session=sessionId&&clientSessions.get(sessionId);
+          if (!session && store && typeof sessionId === 'string' && sessionId.length <= 128) {
+            try {
+              const record = await store.get('clientsession', sessionId);
+              if (record && record.id === sessionId) session = record;
+            } catch { noteDegrade('session'); }
+          }
           if(!session||session.ownerId!==principal.id) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
           clientSessions.delete(sessionId);
+          if (store) {
+            await store.del('clientsession', sessionId).catch(() => noteDegrade('session'));
+            publishInvalidation('session', sessionId);
+          }
         }
         res.writeHead(204,{'cache-control':'no-store'}); return res.end();
       }
@@ -2799,14 +3390,102 @@ account. You can close this tab.</p></body></html>`);
     } finally {
       releaseConcurrency?.();
     }
+  }
+
+  const server = http.createServer((req, res) => {
+    inflightHttp += 1;
+    metrics.set('http_inflight_requests', {}, inflightHttp);
+    const started = Date.now();
+    let pathname = '/';
+    try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch { /* route other */ }
+    const route = routeClass(pathname);
+    const parent = parseTraceparent(req.headers.traceparent);
+    const span = tracer.startSpan('http.request', {
+      parent, attributes: { 'http.route': route } });
+    let settled = false;
+    const settle = (outcome) => {
+      if (settled) return;
+      settled = true;
+      inflightHttp = Math.max(0, inflightHttp - 1);
+      metrics.set('http_inflight_requests', {}, inflightHttp);
+      metrics.inc('http_requests_total', { route, outcome });
+      metrics.observe('http_request_duration_seconds', { route },
+        (Date.now() - started) / 1000);
+      span.end({ outcome, 'http.response.status_code': res.statusCode || 0 });
+      if (scaling.logRequests) {
+        logger.info('http_request', { route, outcome, status: res.statusCode || 0,
+          duration_ms: Date.now() - started, trace_id: span.context.traceId });
+      }
+    };
+    res.on('finish', () => settle(res.statusCode >= 500 ? 'error' : 'ok'));
+    res.on('close', () => settle('aborted'));
+    requestContext.run({ span }, () => handleHttpRequest(req, res)).catch(() => {
+      // handleHttpRequest renders its own errors; this is a last resort.
+      try { sendRpcError(res, null, new BridgeError('INTERNAL_ERROR', 'Internal server error.', 500)); }
+      catch { try { res.destroy(); } catch { /* gone */ } }
+    });
   });
+  server.on('connection', (socket) => {
+    httpSockets.add(socket);
+    socket.on('close', () => httpSockets.delete(socket));
+  });
+
+  // Graceful drain: readiness flips to 503 first (load balancers stop
+  // sending work), new non-health requests are refused, in-flight HTTP
+  // (including upstream calls and writes) gets a bounded window to
+  // finish, then remaining sockets/upstreams are aborted. Background
+  // jobs, the tracer queue and the coordination store are closed after
+  // HTTP drains; the caller closes PostgreSQL last (index.js).
+  let closePromise = null;
+  function closeGateway({ timeoutMs = scaling.drainTimeoutMs } = {}) {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      draining = true;
+      metrics.set('draining', {}, 1);
+      logger.info('drain_started', { inflight: inflightHttp, timeout_ms: timeoutMs });
+      // Let readiness=503 propagate to the load balancer before the
+      // listening socket closes; health/metrics stay up meanwhile.
+      const propagation = Math.min(scaling.drainPropagationMs, timeoutMs);
+      if (propagation > 0) await new Promise((r) => setTimeout(r, propagation));
+      const serverClosed = new Promise((resolve) => {
+        if (!server.listening) return resolve();
+        server.close(() => resolve());
+      });
+      const deadline = Date.now() + timeoutMs;
+      while (inflightHttp > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const forced = inflightHttp > 0;
+      if (forced) {
+        for (const controller of inflightAborters) controller.abort();
+        for (const socket of httpSockets) socket.destroy();
+      }
+      server.closeIdleConnections?.();
+      await Promise.race([serverClosed,
+        new Promise((r) => { const t = setTimeout(r, 2000); t.unref?.(); })]);
+      const jobs = await tenancy.drainJobs(Math.max(0, deadline - Date.now()))
+        .catch(() => ({ drained: false }));
+      await tracer.close().catch(() => {});
+      if (store) await store.close().catch(() => {});
+      clearInterval(cleanupTimer);
+      logger.info('drain_complete', { forced, jobs_drained: jobs.drained });
+      return { forced, jobsDrained: jobs.drained };
+    })();
+    return closePromise;
+  }
 
   server.maxConnections = config.maxConnections;
   server.headersTimeout = Math.min(10_000, config.bodyTimeoutMs);
   server.requestTimeout = config.bodyTimeoutMs + config.requestTimeoutMs + 5_000;
   server.keepAliveTimeout = 5_000;
   server.maxRequestsPerSocket = 100;
-  server.on('close', () => clearInterval(cleanupTimer));
+  server.on('close', () => {
+    clearInterval(cleanupTimer);
+    // Direct server.close() (tests/embedders) still releases coordination
+    // and tracing resources; closeGateway() is the graceful path.
+    if (store) store.close().catch(() => {});
+    tracer.close().catch(() => {});
+  });
 
   return {
     server,
@@ -2814,11 +3493,19 @@ account. You can close this tab.</p></body></html>`);
     sessions,
     rateBuckets,
     cleanup,
-    ready: oauthReady,
+    ready: async () => { await storeReady(); return oauthReady(); },
+    close: closeGateway,
+    drain: closeGateway,
+    metrics,
+    tracer,
+    store,
+    scaling,
+    replicaId,
+    logger,
     oauth: { externalVerifier, embeddedAuthServer },
     tenancy,
     // Exposed for resource-lifecycle tests (listener/timer accounting).
-    internals: { readRemoteBody, readBody },
+    internals: { readRemoteBody, readBody, readRemoteSse, breakers, get draining() { return draining; }, get inflightHttp() { return inflightHttp; } },
   };
 }
 
