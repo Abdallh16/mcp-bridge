@@ -221,12 +221,25 @@ async function resolveEndpoint(rawEndpoint, options) {
     }
   }
 
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+  }
   let addresses;
   if (net.isIP(hostname)) {
     addresses = [{ address: hostname, family: net.isIP(hostname) }];
   } else {
-    const timeoutMs = options.requestTimeoutMs || 30_000;
+    const timeoutMs = options.deadline
+      ? Math.max(0, options.deadline - Date.now())
+      : (options.requestTimeoutMs || 30_000);
+    if (timeoutMs <= 0) {
+      throw new BridgeError('TIMEOUT', 'The MCP endpoint hostname lookup timed out.', 504);
+    }
+    // One timer and at most one abort listener for the whole lookup, both
+    // removed in finally. Note dns.lookup itself cannot be cancelled: on
+    // abort/timeout we abandon its result and never connect with it.
     let timer;
+    let onAbort;
     try {
       addresses = await Promise.race([
         options.dnsLookup(hostname, { all: true, verbatim: true }),
@@ -237,13 +250,23 @@ async function resolveEndpoint(rawEndpoint, options) {
           );
           timer.unref?.();
         }),
+        ...(signal
+          ? [new Promise((_, reject) => {
+              onAbort = () => reject(new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499));
+              signal.addEventListener('abort', onAbort, { once: true });
+            })]
+          : []),
       ]);
     } catch (error) {
       if (error instanceof BridgeError) throw error;
       throw new BridgeError('CONNECT_FAILED', 'The MCP endpoint hostname could not be resolved.', 502);
     } finally {
       clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
     }
+  }
+  if (signal?.aborted) {
+    throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
   }
 
   if (!Array.isArray(addresses) || addresses.length === 0 || addresses.length > 32) {
@@ -566,15 +589,22 @@ function createGateway(userConfig = {}) {
         if (signal.aborted) onAbort();
         else signal.addEventListener('abort', onAbort, { once: true });
       }
-      request.on('error', (error) => {
+      // The timer/listener intentionally live until the request closes,
+      // not merely until headers arrive, so client abort and the overall
+      // deadline also stop a streaming response body. Cleanup is
+      // idempotent and runs on both error and close.
+      let cleanedUp = false;
+      const cleanupPinned = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
         clearTimeout(timer);
         signal?.removeEventListener?.('abort', onAbort);
+      };
+      request.on('error', (error) => {
+        cleanupPinned();
         fail(error);
       });
-      request.on('close', () => {
-        clearTimeout(timer);
-        signal?.removeEventListener?.('abort', onAbort);
-      });
+      request.on('close', cleanupPinned);
       request.end(body);
     });
   }
@@ -585,50 +615,64 @@ function createGateway(userConfig = {}) {
       response.destroy?.();
       throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP response exceeded the configured size limit.', 502);
     }
+    if (signal?.aborted) {
+      response.destroy?.();
+      throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+    }
     const chunks = [];
     let total = 0;
     const iterator = response[Symbol.asyncIterator]
       ? response[Symbol.asyncIterator]()
       : (async function* () { yield Buffer.from(String(response.body ?? '')); })();
-    while (true) {
+
+    // Exactly one abort listener and one deadline timer for the entire
+    // body, however many chunks arrive. The previous implementation added
+    // a fresh { once: true } abort listener inside every Promise.race
+    // iteration and never removed it on success, so a long SSE stream
+    // accumulated listeners on the request signal until Node emitted
+    // MaxListenersExceededWarning (and retained every reject closure).
+    // Both are removed/cleared in finally on every exit path: success,
+    // upstream error, client abort, deadline and size-limit breach.
+    let timer;
+    let onAbort;
+    const interrupted = new Promise((_, reject) => {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        response.destroy?.();
-        throw new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504);
+      timer = setTimeout(
+        () => reject(new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504)),
+        Math.max(0, remaining)
+      );
+      timer.unref?.();
+      if (signal) {
+        onAbort = () => reject(new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499));
+        signal.addEventListener('abort', onAbort, { once: true });
       }
-      let timer;
-      let step;
-      try {
-        step = await Promise.race([
-          iterator.next(),
-          new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504)),
-              remaining
-            );
-            timer.unref?.();
-          }),
-          ...(signal
-            ? [new Promise((_, reject) => {
-                if (signal.aborted) reject(new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499));
-                else signal.addEventListener('abort', () => reject(new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499)), { once: true });
-              })]
-            : []),
-        ]);
-      } catch (error) {
-        response.destroy?.();
-        throw error;
-      } finally {
-        clearTimeout(timer);
+    });
+    // The race below attaches handlers, but if the body finishes first and
+    // the timer/abort somehow fires before finally runs, this keeps the
+    // rejection from ever being unhandled.
+    interrupted.catch(() => {});
+
+    try {
+      while (true) {
+        const step = await Promise.race([iterator.next(), interrupted]);
+        if (step.done) break;
+        const chunk = Buffer.isBuffer(step.value) ? step.value : Buffer.from(step.value);
+        total += chunk.length;
+        if (total > config.maxResponseBytes) {
+          throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP response exceeded the configured size limit.', 502);
+        }
+        chunks.push(chunk);
       }
-      if (step.done) break;
-      const chunk = Buffer.isBuffer(step.value) ? step.value : Buffer.from(step.value);
-      total += chunk.length;
-      if (total > config.maxResponseBytes) {
-        response.destroy?.();
-        throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP response exceeded the configured size limit.', 502);
-      }
-      chunks.push(chunk);
+    } catch (error) {
+      // Stop the upstream stream/iterator, not just our reading of it.
+      // Do not await iterator.return(): a hostile iterator could make it
+      // hang past the deadline; destroy() is what closes the real socket.
+      response.destroy?.();
+      try { iterator.return?.()?.catch?.(() => {}); } catch { /* already broken */ }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
     }
     return Buffer.concat(chunks).toString('utf8');
   }
@@ -638,7 +682,7 @@ function createGateway(userConfig = {}) {
     // Resolve and validate on every request, then pin the socket to a
     // validated address. A later DNS answer that turns private is rejected
     // before connecting, and the transport never re-resolves the hostname.
-    const resolved = await resolveEndpoint(sessionLike.endpoint, config);
+    const resolved = await resolveEndpoint(sessionLike.endpoint, { ...config, signal, deadline });
     const headers = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
@@ -652,6 +696,9 @@ function createGateway(userConfig = {}) {
     // Try at most four validated addresses, and only fall through on a
     // connection failure before any response was received.
     for (const address of resolved.addresses.slice(0, 4)) {
+      if (signal?.aborted) {
+        throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+      }
       let response;
       try {
         response = await pinnedRequest({ resolved, address, headers, body, signal, deadline });
@@ -667,6 +714,10 @@ function createGateway(userConfig = {}) {
         continue;
       }
 
+      if (signal?.aborted) {
+        response.destroy?.();
+        throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+      }
       const status = response.statusCode ?? response.status;
       const responseHeaders = response.headers || {};
       const headerValue = (name) =>
@@ -812,8 +863,17 @@ function createGateway(userConfig = {}) {
         method: 'notifications/initialized',
         params: {},
       }, signal).catch((error) => {
-        if (error?.type === 'CLIENT_ABORTED') throw error;
+        if (error?.type === 'CLIENT_ABORTED') {
+          // The client never received the connection_id; do not leave an
+          // orphaned session (with forwarded credentials) behind.
+          sessions.delete(session.id);
+          throw error;
+        }
       });
+      if (signal?.aborted) {
+        sessions.delete(session.id);
+        throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+      }
 
       return publicSession(session);
     } finally {
@@ -931,7 +991,7 @@ function createGateway(userConfig = {}) {
     }, headers);
   }
 
-  async function readBody(req) {
+  async function readBody(req, signal) {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > config.maxBodyBytes) {
       const error = new BridgeError('REQUEST_TOO_LARGE', 'Request body exceeded the configured size limit.', 413);
@@ -942,40 +1002,54 @@ function createGateway(userConfig = {}) {
     let total = 0;
     const deadline = Date.now() + config.bodyTimeoutMs;
     const iterator = req[Symbol.asyncIterator]();
-    while (true) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
+    // One deadline timer and at most one abort listener for the whole
+    // body (same anti-accumulation pattern as readRemoteBody), both
+    // cleaned up in finally on success, error, abort and timeout.
+    let timer;
+    let onAbort;
+    const interrupted = new Promise((_, reject) => {
+      timer = setTimeout(() => {
         const error = new BridgeError('REQUEST_TIMEOUT', 'Request body was not received in time.', 408);
         error.destroyRequest = true;
-        throw error;
+        reject(error);
+      }, Math.max(0, deadline - Date.now()));
+      timer.unref?.();
+      if (signal) {
+        onAbort = () => {
+          const error = new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+          error.destroyRequest = true;
+          reject(error);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
       }
-      let timer;
-      let step;
-      try {
-        step = await Promise.race([
-          iterator.next(),
-          new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new BridgeError('REQUEST_TIMEOUT', 'Request body was not received in time.', 408)),
-              remaining
-            );
-            timer.unref?.();
-          }),
-        ]);
-      } catch (error) {
-        if (error instanceof BridgeError) throw error;
-        throw new BridgeError('INVALID_ARGUMENTS', 'Request body could not be read.');
-      } finally {
-        clearTimeout(timer);
+    });
+    interrupted.catch(() => {});
+    try {
+      while (true) {
+        const step = await Promise.race([iterator.next(), interrupted]);
+        if (step.done) break;
+        total += step.value.length;
+        if (total > config.maxBodyBytes) {
+          const error = new BridgeError('REQUEST_TOO_LARGE', 'Request body exceeded the configured size limit.', 413);
+          error.destroyRequest = true;
+          throw error;
+        }
+        chunks.push(step.value);
       }
-      if (step.done) break;
-      total += step.value.length;
-      if (total > config.maxBodyBytes) {
-        const error = new BridgeError('REQUEST_TOO_LARGE', 'Request body exceeded the configured size limit.', 413);
-        error.destroyRequest = true;
-        throw error;
+    } catch (error) {
+      try { iterator.return?.()?.catch?.(() => {}); } catch { /* ignore */ }
+      if (error instanceof BridgeError) throw error;
+      // A socket error mid-body is almost always the client going away.
+      if (signal?.aborted || req.destroyed) {
+        const aborted = new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+        aborted.destroyRequest = true;
+        throw aborted;
       }
-      chunks.push(step.value);
+      throw new BridgeError('INVALID_ARGUMENTS', 'Request body could not be read.');
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
     }
     const text = Buffer.concat(chunks).toString('utf8');
     if (!text) return {};
@@ -1031,7 +1105,7 @@ function createGateway(userConfig = {}) {
       if (!/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
         throw new BridgeError('INVALID_ARGUMENTS', 'Content-Type must be application/json.', 415);
       }
-      const body = await readBody(req);
+      const body = await readBody(req, abortController.signal);
       rpcId = body.id === undefined ? null : body.id;
       if (body.jsonrpc !== undefined && body.jsonrpc !== '2.0') {
         throw new BridgeError('INVALID_ARGUMENTS', 'jsonrpc must be "2.0" when provided.');
@@ -1067,7 +1141,15 @@ function createGateway(userConfig = {}) {
   server.maxRequestsPerSocket = 100;
   server.on('close', () => clearInterval(cleanupTimer));
 
-  return { server, config, sessions, rateBuckets, cleanup };
+  return {
+    server,
+    config,
+    sessions,
+    rateBuckets,
+    cleanup,
+    // Exposed for resource-lifecycle tests (listener/timer accounting).
+    internals: { readRemoteBody, readBody },
+  };
 }
 
 module.exports = {

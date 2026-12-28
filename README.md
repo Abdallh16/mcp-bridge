@@ -152,6 +152,7 @@ See [`.env.example`](.env.example) for all supported settings.
 - Session IDs are generated with `crypto.randomBytes(32)`, expire after inactivity, and are bound to the authenticated principal. Failed connection-ID lookups have a stricter rate limit, unknown/expired/other-owner IDs return the same error, and unauthenticated `mcp_status` listings do not include usable connection IDs. `mcp_status` returns only the endpoint origin, never its path or query.
 - Upstream error bodies and JSON-RPC error text/data are never reflected to the caller, because they can contain echoed credentials. Forwarded `authorization`/`x-api-key` values stay in session memory and are not returned or logged.
 - Incoming bodies, remote responses, JSON depth/node counts and SSE event counts are size-limited. Request-body and remote deadlines, per-IP/principal rate limits, global/per-client concurrency caps, a connection cap and periodic cleanup bound slowloris, flooding and map growth. Parallel `connect_mcp` calls reserve session slots before connecting, so they cannot race past the session limits.
+- Cancellation is end-to-end: if the gateway client disconnects during DNS lookup, connection, slow upstream headers or a streaming JSON/SSE body, the upstream socket and response iterator are destroyed and no session is left orphaned. Body readers use exactly one abort listener and one deadline timer for the whole stream (removed/cleared on every exit path), so long SSE responses cannot accumulate listeners.
 - Bearer token comparison hashes both sides before a constant-time compare.
 - Errors use a structured JSON-RPC shape with a machine-readable `error.data.type`.
 
@@ -167,7 +168,7 @@ Remote Streamable HTTP servers may answer with either JSON or `text/event-stream
 npm run check
 ```
 
-The test suite starts mock MCP servers and covers connect/discover/call/status/disconnect, JSON and SSE responses, forwarded-header restrictions, Bearer authentication, the full blocked IPv4/IPv6 range matrix, DNS-rebinding pinning, pinned TLS SNI/Host/certificate identity, secret non-reflection, session guessing/expiry/limit races, slow/oversized/deep bodies, oversized/slow upstream responses, SSE floods, concurrency caps, cleanup, rate limiting, and production startup rules.
+The test suite starts mock MCP servers and covers connect/discover/call/status/disconnect, JSON and SSE responses, forwarded-header restrictions, Bearer authentication, the full blocked IPv4/IPv6 range matrix, DNS-rebinding pinning, pinned TLS SNI/Host/certificate identity, secret non-reflection, session guessing/expiry/limit races, slow/oversized/deep bodies, oversized/slow upstream responses, SSE floods, concurrency caps, cleanup, rate limiting, and production startup rules. Cancellation tests verify that a 3,000-chunk SSE body keeps exactly one abort listener (no `MaxListenersExceededWarning`), that client disconnect during DNS, slow headers or streaming closes the upstream socket without orphaning sessions, and an integration test runs the full initialize/tools flow against an independently implemented stateful MCP server over local TLS with SSE tool responses. No live third-party MCP server is tested.
 
 ## License
 
