@@ -140,7 +140,7 @@ test('shared rate limit across replicas; Redis outage degrades bounded and fails
   const key = crypto.randomBytes(32).toString('base64');
   const mk = (extra = {}) => createGateway({
     allowPrivateEndpoints: true, rateLimitMax: 4, rateLimitWindowMs: 1000,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }],
     scaling: { mode: 'scaled', store: new MemoryStore({ backend }),
       sessionEncryptionKey: key, drainPropagationMs: 0, ...extra },
@@ -202,7 +202,7 @@ test('circuit breaker opens, rejects fast, half-open probe recovers; writes neve
   const upPort = await listen(up.server);
   const gw = createGateway({
     allowPrivateEndpoints: true,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }],
     scaling: { breakerFailureThreshold: 2, breakerResetMs: 250, drainPropagationMs: 0 },
   });
@@ -231,7 +231,7 @@ test('circuit breaker opens, rejects fast, half-open probe recovers; writes neve
   mode = 'drop-once'; listAttempts = 0;
   const gw2 = createGateway({
     allowPrivateEndpoints: true,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }],
     scaling: { drainPropagationMs: 0 },
   });
@@ -251,7 +251,7 @@ test('metrics auth + cardinality guard, tracing propagation, structured logs wit
   const upPort = await listen(up.server);
   const gw = createGateway({
     allowPrivateEndpoints: true,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }],
     logger: { info: (e, f) => logs.push({ e, f }), warn: (e, f) => logs.push({ e, f }),
       error: (e, f) => logs.push({ e, f }) },
@@ -329,7 +329,7 @@ test('upstream SSE: incremental parse, early termination, stall and event caps, 
   const upPort = await listen(up);
   const gw = createGateway({
     allowPrivateEndpoints: true, requestTimeoutMs: 10000,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }],
     scaling: { sseIdleTimeoutMs: 200, drainPropagationMs: 0 },
   });
@@ -405,7 +405,7 @@ test('graceful drain: readiness flips, in-flight write completes, new work refus
   const upPort = await listen(up.server);
   const gw = createGateway({
     allowPrivateEndpoints: true,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }],
     scaling: { drainPropagationMs: 300 },
   });

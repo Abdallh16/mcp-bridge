@@ -1,13 +1,32 @@
 # Scaled profile wiring. Use together with the base file:
 #   docker compose -f docker-compose.yml -f docker-compose.scaled.yml \
 #     --profile scaled up -d --build --wait
-# Redis requires REDIS_PASSWORD (openssl rand -hex 32) and is reachable
-# only on the internal Compose network; no host port is published.
+# Redis is defined only here, always authenticated, reachable only on the
+# internal backend network, and publishes no host port. The password is
+# written to a container-local config file at startup instead of being
+# passed in redis-server argv.
 services:
   redis:
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"]
+    image: redis:7-bookworm
+    profiles: ["scaled"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    user: "999:999"
+    tmpfs: ["/tmp"]
     environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
       REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    entrypoint: ["sh", "-c", "umask 077; printf 'appendonly yes\\ndir /data\\nrequirepass %s\\n' \"$$REDIS_PASSWORD\" > /tmp/redis.conf; exec redis-server /tmp/redis.conf"]
+    volumes:
+      - redis-data:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
   gateway:
     depends_on:
       postgres:

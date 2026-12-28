@@ -8,14 +8,29 @@ function positiveInt(value, fallback, max) {
 }
 function databaseConfigFromEnv(env = process.env) {
   const connectionString = env.DATABASE_URL || '';
-  if (!connectionString) return null;
-  let url;
-  try { url = new URL(connectionString); } catch { throw new Error('DATABASE_URL is invalid.'); }
-  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error('DATABASE_URL must use postgres:// or postgresql://.');
-  const sslMode = (env.MCP_BRIDGE_DATABASE_SSL || url.searchParams.get('sslmode') || 'prefer').toLowerCase();
+  // Component form (DATABASE_HOST/PORT/USER/PASSWORD/NAME) avoids building
+  // a URL by string interpolation, so arbitrary passwords/usernames never
+  // need URL-escaping. Compose uses this form.
+  const hasComponents = Boolean(env.DATABASE_HOST || env.DATABASE_NAME ||
+    env.DATABASE_USER || env.DATABASE_PASSWORD);
+  if (!connectionString && !hasComponents) return null;
+  let url = null;
+  if (connectionString) {
+    try { url = new URL(connectionString); } catch { throw new Error('DATABASE_URL is invalid.'); }
+    if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error('DATABASE_URL must use postgres:// or postgresql://.');
+  } else if (!env.DATABASE_NAME) {
+    throw new Error('DATABASE_NAME is required with DATABASE_HOST components.');
+  }
+  const sslMode = (env.MCP_BRIDGE_DATABASE_SSL || url?.searchParams.get('sslmode') || 'prefer').toLowerCase();
   if (!['disable', 'prefer', 'require', 'verify-full'].includes(sslMode)) throw new Error('MCP_BRIDGE_DATABASE_SSL is invalid.');
   return {
-    connectionString,
+    ...(connectionString ? { connectionString } : {
+      host: env.DATABASE_HOST || 'localhost',
+      port: positiveInt(env.DATABASE_PORT, 5432, 65535),
+      user: env.DATABASE_USER || undefined,
+      password: env.DATABASE_PASSWORD || undefined,
+      database: env.DATABASE_NAME,
+    }),
     max: positiveInt(env.MCP_BRIDGE_DATABASE_POOL_MAX, 10, 100),
     connectionTimeoutMillis: positiveInt(env.MCP_BRIDGE_DATABASE_CONNECT_TIMEOUT_MS, 5000, 60000),
     query_timeout: positiveInt(env.MCP_BRIDGE_DATABASE_QUERY_TIMEOUT_MS, 15000, 300000),

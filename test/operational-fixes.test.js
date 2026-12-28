@@ -6,7 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { createGateway, configFromEnv, normalizePolicy } = require('../src/server');
-const { pgEnvFromDatabaseUrl } = require('../src/foundation/pg-env');
+const { pgEnvFromDatabaseUrl, pgEnvFromEnv } = require('../src/foundation/pg-env');
 
 const root = path.join(__dirname, '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
@@ -103,8 +103,46 @@ test('physical backup connection uses libpq env, never password in argv', () => 
   const cli = read('scripts/cli.js');
   assert.doesNotMatch(cli, /, process\.env\.DATABASE_URL\]/);
   assert.doesNotMatch(cli, /--dbname=\$\{process\.env\.DATABASE_URL\}/);
-  assert.match(cli, /pgEnvFromDatabaseUrl\(process\.env\.DATABASE_URL\)/);
+  assert.match(cli, /pgEnvFromEnv\(process\.env\)/);
   assert.throws(() => pgEnvFromDatabaseUrl('mysql://u:p@h/db'), /postgres/);
+  // Child env is allowlisted: no DATABASE_URL, master key or stale PG*.
+  const child = pgEnvFromDatabaseUrl(
+    'postgres://u:changeme@localhost/app?sslmode=verify-full&sslrootcert=/tmp/ca.pem&channel_binding=require',
+    { PATH: '/usr/bin', DATABASE_URL: 'postgres://u:changeme@localhost/db',
+      MCP_BRIDGE_MASTER_KEY: 'master-secret', PGPASSFILE: '/tmp/pgpass',
+      PGSERVICE: 'svc', PGSSLCERT: '/tmp/stale', OAUTH_CLIENT_SECRET: 'oauth-secret' });
+  assert.equal(child.env.PATH, '/usr/bin');
+  assert.equal(child.env.PGSSLROOTCERT, '/tmp/ca.pem');
+  assert.equal(child.env.PGCHANNELBINDING, 'require');
+  for (const leaked of ['DATABASE_URL', 'MCP_BRIDGE_MASTER_KEY', 'PGPASSFILE',
+    'PGSERVICE', 'PGSSLCERT', 'OAUTH_CLIENT_SECRET']) {
+    assert.equal(child.env[leaked], undefined, `${leaked} must not reach pg tools`);
+  }
+  // Unsupported parameters are rejected by name, never silently dropped;
+  // the secret value is not echoed.
+  assert.throws(() => pgEnvFromDatabaseUrl('postgres://u:changeme@localhost/db?passfile=/tmp/secret'),
+    (e) => /passfile/.test(e.message) && !e.message.includes('/tmp/secret'));
+  assert.throws(() => pgEnvFromDatabaseUrl('postgres://u:changeme@localhost/db?options=-c%20role%3Dadmin'),
+    /options/);
+  assert.equal(pgEnvFromDatabaseUrl(
+    'postgres://u:changeme@localhost/db?options=-c%20search_path%3Dapp').env.PGOPTIONS,
+    '-c search_path=app');
+  // IPv6, socket and multi-host forms.
+  assert.equal(pgEnvFromDatabaseUrl('postgres://u:changeme@[::1]:5433/db').env.PGHOST, '::1');
+  assert.equal(pgEnvFromDatabaseUrl('postgres://u:changeme@[::1]:5433/db').env.PGPORT, '5433');
+  assert.equal(pgEnvFromDatabaseUrl('postgres://u:changeme@/db?host=/var/run/postgresql').env.PGHOST,
+    '/var/run/postgresql');
+  const multi = pgEnvFromDatabaseUrl('postgres://u:changeme@localhost:5432,127.0.0.1:5433/db');
+  assert.equal(multi.env.PGHOST, 'localhost,127.0.0.1');
+  assert.equal(multi.env.PGPORT, '5432,5433');
+  assert.throws(() => pgEnvFromDatabaseUrl('postgres://u:p%zz@localhost/db'), /percent-encoding/);
+  // Component form (Compose): arbitrary password, no URL interpolation.
+  const components = pgEnvFromEnv({ PATH: '/usr/bin', DATABASE_HOST: 'postgres',
+    DATABASE_PORT: '5432', DATABASE_USER: 'mcp_bridge',
+    DATABASE_PASSWORD: 'p@ss:word/with?chars', DATABASE_NAME: 'mcp_bridge',
+    MCP_BRIDGE_MASTER_KEY: 'master-secret' });
+  assert.equal(components.env.PGPASSWORD, 'p@ss:word/with?chars');
+  assert.equal(components.env.MCP_BRIDGE_MASTER_KEY, undefined);
 });
 
 test('compose from-scratch path is safe and self-contained', () => {
@@ -122,8 +160,19 @@ test('compose from-scratch path is safe and self-contained', () => {
   assert.match(compose, /stop_grace_period: 30s/);
   assert.match(compose, /\/health\/ready/);
   assert.match(scaled, /MCP_BRIDGE_SCALING_MODE: scaled/);
-  assert.match(scaled, /--requirepass/);
+  // Redis password never in redis-server argv; Redis only in scaled file.
+  assert.doesNotMatch(scaled, /--requirepass/);
+  assert.match(scaled, /requirepass %s/);
+  assert.doesNotMatch(compose, /^  redis:/m);
+  assert.match(scaled, /^  redis:/m);
   assert.match(scaled, /redis:\s*\n\s+condition: service_healthy/);
+  assert.match(compose, /DATABASE_HOST: postgres/);
+  assert.doesNotMatch(compose, /DATABASE_URL: postgres:\/\//);
+  assert.match(compose, /cap_drop: \["ALL"\]/);
+  assert.match(compose, /no-new-privileges:true/);
+  assert.match(compose, /internal: true/);
+  assert.match(compose, /\/health\/live/);
   assert.match(dockerfile, /postgresql-client-16/);
-  assert.match(dockerfile, /\/health\/ready/);
+  assert.match(dockerfile, /B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8/);
+  assert.match(dockerfile, /\/health\/live/);
 });

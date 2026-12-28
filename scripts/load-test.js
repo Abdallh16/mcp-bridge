@@ -80,7 +80,7 @@ async function main() {
   const makeReplica = () => createGateway({
     allowPrivateEndpoints: true,
     rateLimitMax: 100000, maxConcurrentRequests: 500, maxConcurrentPerClient: 500, maxSseEvents: 5000,
-    users: [{ id: 'alice', token: alice, policy: {} }],
+    users: [{ id: 'alice', token: alice, policy: { readTools: ['docs:search_docs', 'docs:big_result'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp`, maxConcurrent: 200 }],
     quotas: { concurrency: { tenant: 500, user: 500, tenantServer: 200, globalServer: 400 } },
     scaling: { mode: 'scaled',

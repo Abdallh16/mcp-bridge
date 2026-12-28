@@ -405,7 +405,7 @@ test('legacy mode: reads keep working, writes restricted, confirm_write is a no-
   const upPort = await listen(upstream);
   const alice = 'alice-legacy-token-123456789012345';
   const restricted = createGateway({ allowPrivateEndpoints: true,
-    users: [{ id: 'alice', token: alice, policy: { writePolicy: 'confirm' } }],
+    users: [{ id: 'alice', token: alice, policy: { writePolicy: 'confirm', readTools: ['docs:search_docs'] } }],
     servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${upPort}/mcp` }] });
   const permissive = createGateway({ allowPrivateEndpoints: true,
     users: [{ id: 'alice', token: alice, policy: { writePolicy: 'allow' } }],
@@ -415,7 +415,7 @@ test('legacy mode: reads keep working, writes restricted, confirm_write is a no-
     const call = async (tool, extra = {}) =>
       (await rpc(rp, 'tools/call', { name: 'call_tool',
         arguments: { server_id: 'docs', tool_name: tool, arguments: {}, ...extra } }, bearer(alice))).body.result;
-    assert.equal((await call('search_docs')).isError, false); // legacy read still works
+    assert.equal((await call('search_docs')).isError, false); // operator-classified legacy read
     assert.equal((await call('delete_doc', { confirm_write: true })).structuredContent.error_type, 'POLICY_DENIED');
     assert.equal(calls.filter((c) => c.name === 'delete_doc').length, 0);
     const legacyCall = await rpc(rp, 'call_mcp_tool',

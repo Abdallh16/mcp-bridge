@@ -520,9 +520,9 @@ class IdentityService {
       email: row.email, displayName: row.display_name, role: row.role, scopes,
       tokenId: row.id, tokenPrefix: row.token_prefix, serverRestrictions: row.server_restrictions,
       mustRotate: Boolean(row.force_rotation), grants,
-      policy: { readOnly: row.role === 'readonly', writePolicy: row.role === 'readonly' ? 'deny' : 'require_approval',
-        allowServers: undefined, denyServers: [], allowTools: undefined, denyTools: [],
-        allowDynamicServers: ['owner', 'admin'].includes(row.role) && scopes.includes('admin:servers'), writePolicyExplicit: true },
+      policy: { readOnly: row.role === 'readonly',
+        allowServers: undefined, denyServers: [], allowTools: undefined, denyTools: [], readTools: [],
+        allowDynamicServers: ['owner', 'admin'].includes(row.role) && scopes.includes('admin:servers') },
     };
   }
 
@@ -548,10 +548,9 @@ class IdentityService {
       tenantId, organizationSlug: row.organization_slug, userId,
       email: row.email, displayName: row.display_name, role: row.role, scopes: capped,
       tokenId, tokenPrefix, serverRestrictions, mustRotate: false, grants,
-      policy: { readOnly: row.role === 'readonly', writePolicy: row.role === 'readonly' ? 'deny' : 'require_approval',
-        allowServers: undefined, denyServers: [], allowTools: undefined, denyTools: [],
-        allowDynamicServers: ['owner', 'admin'].includes(row.role) && capped.includes('admin:servers'),
-        writePolicyExplicit: true },
+      policy: { readOnly: row.role === 'readonly',
+        allowServers: undefined, denyServers: [], allowTools: undefined, denyTools: [], readTools: [],
+        allowDynamicServers: ['owner', 'admin'].includes(row.role) && capped.includes('admin:servers') },
     };
   }
   async createGatewaySession(principal, { protocolVersion, ttlMs = 30 * 60000 } = {}) {

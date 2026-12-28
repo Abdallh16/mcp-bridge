@@ -38,8 +38,17 @@ docker compose run --rm gateway node scripts/cli.js bootstrap --slug acme --name
 
 The gateway starts with a safe built-in config (no shared servers,
 approval required). Set `MCP_BRIDGE_CONFIG_JSON` in `.env` for shared
-servers, or mount your own config via a Compose override. CI runs a
-literal Compose smoke test (`scripts/ci/verify-compose.js`).
+servers, or mount your own config via a Compose override. Upgrade note:
+`./mcp-bridge.config.json` is no longer bind-mounted automatically.
+Redis exists only in the scaled override, always authenticated, on the
+internal backend network; its password is written to a container-local
+config file, never passed in `redis-server` argv. Database settings use
+component environment variables (`DATABASE_HOST`/`PORT`/`USER`/
+`PASSWORD`/`NAME`), so credentials never need URL-escaping. Container
+healthchecks are liveness (`/health/live`); gate traffic on
+`/health/ready` at the proxy/load balancer so a database outage does
+not restart-loop the gateway. CI runs a literal Compose smoke test
+(`scripts/ci/verify-compose.js`).
 
 Legacy single-node mode (no PostgreSQL): `init --mode legacy`, add
 servers/users to the JSON config, `doctor`, `npm start`. Static tokens
@@ -129,8 +138,10 @@ Physical (full disaster recovery):
 node scripts/cli.js backup --physical --out ./mcp-bridge.dump   # pg_dump 16
 node scripts/cli.js restore --physical --file ./mcp-bridge.dump --yes
 # In Compose: docker compose exec gateway node scripts/cli.js backup --physical --out /tmp/mcp-bridge.dump
-# Connection settings reach pg_dump/pg_restore via libpq PG* environment
-# variables; the database password is never placed in argv.
+# Connection settings reach pg_dump/pg_restore via a minimal libpq PG*
+# environment (allowlisted base env only: no DATABASE_URL, master key or
+# stale PG* overrides are inherited); the password is never placed in argv.
+# Unsupported DATABASE_URL parameters are rejected by name, never dropped.
 node scripts/cli.js migrate && node scripts/cli.js doctor
 node scripts/cli.js audit verify
 ```

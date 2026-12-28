@@ -129,6 +129,9 @@ function sanitizeServer(raw) {
       read_only: Boolean(raw.policy.readOnly || raw.policy.read_only),
       allow_servers: raw.policy.allowServers || raw.policy.allow_servers || null,
       deny_servers: raw.policy.denyServers || raw.policy.deny_servers || null,
+      allow_tools: raw.policy.allowTools || raw.policy.allow_tools || null,
+      deny_tools: raw.policy.denyTools || raw.policy.deny_tools || null,
+      read_tools: raw.policy.readTools || raw.policy.read_tools || null,
     } : null,
   };
 }

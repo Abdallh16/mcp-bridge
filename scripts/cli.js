@@ -200,11 +200,11 @@ async function cmdDoctor(flags) {
     check('env_local_permissions', (stat.mode & 0o077) === 0 ? 'ok' : 'warn',
       `.env.local mode ${(stat.mode & 0o777).toString(8)} (0600 recommended)`);
   }
-  const mode = process.env.MCP_BRIDGE_MODE || (process.env.DATABASE_URL ? 'product' : 'legacy');
+  const mode = process.env.MCP_BRIDGE_MODE || ((process.env.DATABASE_URL || process.env.DATABASE_HOST || process.env.DATABASE_NAME) ? 'product' : 'legacy');
   check('mode', 'ok', mode);
   if (mode === 'product') {
-    check('database_url', process.env.DATABASE_URL ? 'ok' : 'fail',
-      process.env.DATABASE_URL ? 'set (value not shown)' : 'DATABASE_URL is required in product mode');
+    check('database_url', (process.env.DATABASE_URL || process.env.DATABASE_HOST || process.env.DATABASE_NAME) ? 'ok' : 'fail',
+      (process.env.DATABASE_URL || process.env.DATABASE_HOST || process.env.DATABASE_NAME) ? 'set (value not shown)' : 'DATABASE_URL or DATABASE_HOST/DATABASE_NAME is required in product mode');
     try {
       const { loadKeyring } = require('../src/foundation/secrets');
       const keyring = loadKeyring(process.env);
@@ -450,13 +450,12 @@ async function cmdBackup(flags) {
       print({ ok: false, executed: false, reason: 'pg_dump not found on PATH', guidance });
       process.exit(2);
     }
-    if (!process.env.DATABASE_URL) {
-      print({ ok: false, executed: false, reason: 'DATABASE_URL is required for a physical backup', guidance });
+    const { pgEnvFromEnv } = require('../src/foundation/pg-env');
+    let pg; try { pg = pgEnvFromEnv(process.env); } catch (error) { print({ ok: false, executed: false, reason: error.message, guidance }); process.exit(2); }
+    if (!pg) {
+      print({ ok: false, executed: false, reason: 'DATABASE_URL or DATABASE_HOST/DATABASE_NAME is required for a physical backup', guidance });
       process.exit(2);
     }
-    const { pgEnvFromDatabaseUrl } = require('../src/foundation/pg-env');
-    let pg; try { pg = pgEnvFromDatabaseUrl(process.env.DATABASE_URL); }
-    catch (error) { print({ ok: false, executed: false, reason: error.message, guidance }); process.exit(2); }
     const result = spawnSync('pg_dump',
       ['--format=custom', `--file=${flags.out}`, `--dbname=${pg.database}`],
       { stdio: 'inherit', env: pg.env });
@@ -512,13 +511,12 @@ async function cmdRestore(flags) {
       print({ ok: false, executed: false, reason: 'pg_restore not found on PATH', guidance });
       process.exit(2);
     }
-    if (!process.env.DATABASE_URL) {
-      print({ ok: false, executed: false, reason: 'DATABASE_URL is required for a physical restore', guidance });
+    const { pgEnvFromEnv } = require('../src/foundation/pg-env');
+    let pg; try { pg = pgEnvFromEnv(process.env); } catch (error) { print({ ok: false, executed: false, reason: error.message, guidance }); process.exit(2); }
+    if (!pg) {
+      print({ ok: false, executed: false, reason: 'DATABASE_URL or DATABASE_HOST/DATABASE_NAME is required for a physical restore', guidance });
       process.exit(2);
     }
-    const { pgEnvFromDatabaseUrl } = require('../src/foundation/pg-env');
-    let pg; try { pg = pgEnvFromDatabaseUrl(process.env.DATABASE_URL); }
-    catch (error) { print({ ok: false, executed: false, reason: error.message, guidance }); process.exit(2); }
     const result = spawnSync('pg_restore',
       ['--clean', '--if-exists', `--dbname=${pg.database}`, flags.file],
       { stdio: 'inherit', env: pg.env });

@@ -67,7 +67,7 @@ test('idempotent upstream requests retry transient closes; tools/call does not',
   const counts = {};
   const gateway = createGateway({
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-    users: [{ id: 'owner', token }],
+    users: [{ id: 'owner', token, policy: { readTools: ['docs:read_docs'] } }],
     servers: [{ id: 'docs', endpoint: 'https://example.com/mcp' }],
     transportImpl: async ({ body }) => {
       const payload = JSON.parse(body);
@@ -121,7 +121,7 @@ test('explicit HTTPS CONNECT egress proxy preserves TLS identity and blocks loca
     tlsCa: cert,
     httpsProxy: `http://proxy-user:proxy-pass@127.0.0.1:${proxyPort}`,
     dnsLookup: async () => { throw new Error('local DNS must not be used in proxy mode'); },
-    users: [{ id: 'owner', token, policy: { allowDynamicServers: true } }],
+    users: [{ id: 'owner', token, policy: { allowDynamicServers: true, readTools: ['read_docs'] } }],
     servers: [{ id: 'docs', endpoint: 'https://example.test/mcp' }],
   });
   const port = await listen(gateway.server);
