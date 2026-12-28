@@ -14,6 +14,7 @@
 // semantics in bounded memory.
 const crypto = require('node:crypto');
 const { normalizeEgressProfile } = require('./egress');
+const { BoundedSemaphore } = require('../scaling/resilience');
 const { redactValue } = require('../foundation/redaction');
 
 class QuotaError extends Error {
@@ -154,7 +155,9 @@ function scopeKeys(principal, serverId = null) {
 
 class TenancyService {
   constructor(database, audit, { quotas = {}, egress = {}, now = () => Date.now(),
-    allowPrivate = false } = {}) {
+    allowPrivate = false, store = null, bulkheadQueueMax = 0,
+    bulkheadQueueTimeoutMs = 5000, leaseTtlMs = 120_000, replicaId = '',
+    onDegrade = null } = {}) {
     this.database = database || null; // null = legacy in-memory mode
     this.auditService = audit || null;
     this.defaultQuotas = normalizeQuotas(quotas);
@@ -168,6 +171,18 @@ class TenancyService {
     this.bulkheads = new Map(); // key -> active count
     this.profileCache = new Map(); // tenantId -> {quotas, egress, expiresAt}
     this.lastCleanup = 0;
+    // Stage 6: optional coordination store (Redis in scaled mode).
+    // Bulkheads become cross-replica leases and legacy-mode quota
+    // counters become shared; product-mode quotas stay in PostgreSQL.
+    this.store = store;
+    this.bulkheadQueueMax = bulkheadQueueMax;
+    this.bulkheadQueueTimeoutMs = bulkheadQueueTimeoutMs;
+    this.leaseTtlMs = leaseTtlMs;
+    this.replicaId = replicaId;
+    this.onDegrade = onDegrade;
+    this.semaphores = new Map(); // key -> BoundedSemaphore (local bulkheads)
+    this.bulkheadWaiters = new Map(); // key -> queued waiters (distributed)
+    this.jobsInFlight = new Set();
   }
 
   windowStart(at = this.now()) {
@@ -212,6 +227,12 @@ class TenancyService {
     return value;
   }
   invalidateProfile(tenantId) { this.profileCache.delete(tenantId); }
+  publishProfileInvalidation(tenantId) {
+    if (!this.store) return;
+    const keyHash = crypto.createHash('sha256').update(String(tenantId)).digest('hex');
+    this.store.publish('invalidation',
+      { type: 'profile', keyHash, replicaId: this.replicaId }).catch(() => {});
+  }
 
   // Consume amounts across scopes/metrics atomically. entries:
   // [{scope:{kind,key}, metric, amount}] with limits from the tenant
@@ -234,6 +255,20 @@ class TenancyService {
     entries.sort((a, b) => `${a.scope.key}|${a.metric}`.localeCompare(`${b.scope.key}|${b.metric}`));
     const at = this.now();
     const windowStart = this.windowStart(at);
+    if (!this.database && this.store) {
+      try {
+        const result = await this.store.consumeQuota(
+          entries.map((e) => ({ key: e.scope.key, metric: e.metric,
+            amount: e.amount, limit: e.limit })), this.defaultQuotas.windowMs);
+        if (!result.ok) throw new QuotaError(result.metric, this.retryAfterMs(at));
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof QuotaError) throw error;
+        // Coordination outage degrades to bounded per-replica counters;
+        // it never becomes unlimited and never grants access by itself.
+        this.onDegrade?.('quota');
+      }
+    }
     if (!this.database) {
       for (const entry of entries) {
         const key = `${entry.scope.key}|${entry.metric}|${windowStart}`;
@@ -315,37 +350,103 @@ class TenancyService {
       quotas: profile.quotas, egress: profile.egress };
   }
 
-  // Concurrency bulkheads: fail-fast counters, no queue to exhaust.
+  // Concurrency bulkheads. Single-node: bounded local semaphores
+  // (fail-fast by default, optional bounded FIFO queue). Scaled mode:
+  // cross-replica leases in the coordination store with a bounded
+  // polling wait queue; a Redis outage degrades to the local semaphore
+  // (still bounded per replica) rather than unlimited concurrency.
   // Keys are tenant-prefixed; release is idempotent.
-  acquireBulkhead(key, limit, metric = 'concurrency') {
-    const active = this.bulkheads.get(key) || 0;
-    if (active >= limit) throw new QuotaError(metric, 1000);
-    this.bulkheads.set(key, active + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const current = (this.bulkheads.get(key) || 1) - 1;
-      if (current <= 0) this.bulkheads.delete(key);
-      else this.bulkheads.set(key, current);
-    };
+  _localSemaphore(key, limit) {
+    let semaphore = this.semaphores.get(key);
+    if (!semaphore) {
+      semaphore = new BoundedSemaphore({ maxConcurrent: limit,
+        maxQueue: this.bulkheadQueueMax,
+        queueTimeoutMs: this.bulkheadQueueTimeoutMs, scope: 'bulkhead' });
+      if (this.semaphores.size > 10000) this.semaphores.clear();
+      this.semaphores.set(key, semaphore);
+    }
+    semaphore.maxConcurrent = limit;
+    return semaphore;
   }
-  async acquireUpstreamBulkheads(principal, serverId) {
+  async acquireBulkhead(key, limit, metric = 'concurrency', signal = null) {
+    const active = this.bulkheads.get(key) || 0;
+    if (this.store) {
+      try {
+        let token = await this.store.acquireLease(key, limit, this.leaseTtlMs);
+        if (!token && this.bulkheadQueueMax > 0) {
+          const waiters = this.bulkheadWaiters.get(key) || 0;
+          if (waiters < this.bulkheadQueueMax) {
+            this.bulkheadWaiters.set(key, waiters + 1);
+            try {
+              const deadline = Date.now() + this.bulkheadQueueTimeoutMs;
+              while (!token && Date.now() < deadline) {
+                if (signal?.aborted) {
+                  const error = new Error('Client disconnected.');
+                  error.type = 'CLIENT_ABORTED'; error.status = 499;
+                  throw error;
+                }
+                await new Promise((r) => setTimeout(r, 25));
+                token = await this.store.acquireLease(key, limit, this.leaseTtlMs);
+              }
+            } finally {
+              const current = (this.bulkheadWaiters.get(key) || 1) - 1;
+              if (current <= 0) this.bulkheadWaiters.delete(key);
+              else this.bulkheadWaiters.set(key, current);
+            }
+          }
+        }
+        if (!token) throw new QuotaError(metric, 1000);
+        this.bulkheads.set(key, active + 1);
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          const current = (this.bulkheads.get(key) || 1) - 1;
+          if (current <= 0) this.bulkheads.delete(key);
+          else this.bulkheads.set(key, current);
+          // Fire-and-forget: the lease also expires on its own, so a
+          // failed release can only hold capacity briefly, never leak it.
+          this.store.releaseLease(key, token).catch(() => {});
+        };
+      } catch (error) {
+        if (error instanceof QuotaError || error?.type === 'CLIENT_ABORTED') throw error;
+        this.onDegrade?.('bulkhead');
+        // fall through to the bounded local semaphore
+      }
+    }
+    try {
+      const release = await this._localSemaphore(key, limit).acquire(signal);
+      this.bulkheads.set(key, (this.bulkheads.get(key) || 0) + 1);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const current = (this.bulkheads.get(key) || 1) - 1;
+        if (current <= 0) this.bulkheads.delete(key);
+        else this.bulkheads.set(key, current);
+        release();
+      };
+    } catch (error) {
+      if (error?.type === 'CLIENT_ABORTED') throw error;
+      throw new QuotaError(metric, 1000);
+    }
+  }
+  async acquireUpstreamBulkheads(principal, serverId, signal = null) {
     const { concurrency } = (await this.profileFor(principal?.tenantId)).quotas;
     const releases = [];
     try {
       if (principal?.tenantId) {
-        releases.push(this.acquireBulkhead(`tenant:${principal.tenantId}`, concurrency.tenant));
-        releases.push(this.acquireBulkhead(
-          `user:${principal.tenantId}:${principal.userId}`, concurrency.user));
-        releases.push(this.acquireBulkhead(
-          `tenant-server:${principal.tenantId}:${serverId}`, concurrency.tenantServer));
+        releases.push(await this.acquireBulkhead(`tenant:${principal.tenantId}`, concurrency.tenant, 'concurrency', signal));
+        releases.push(await this.acquireBulkhead(
+          `user:${principal.tenantId}:${principal.userId}`, concurrency.user, 'concurrency', signal));
+        releases.push(await this.acquireBulkhead(
+          `tenant-server:${principal.tenantId}:${serverId}`, concurrency.tenantServer, 'concurrency', signal));
       } else {
-        releases.push(this.acquireBulkhead(`principal:${principal?.id}`, concurrency.user));
+        releases.push(await this.acquireBulkhead(`principal:${principal?.id}`, concurrency.user, 'concurrency', signal));
       }
       // Global per-server bulkhead protects the shared upstream itself
       // from every tenant combined (noisy-neighbor stampede).
-      releases.push(this.acquireBulkhead(`server:${serverId}`, concurrency.globalServer));
+      releases.push(await this.acquireBulkhead(`server:${serverId}`, concurrency.globalServer, 'concurrency', signal));
     } catch (error) {
       for (const release of releases.reverse()) release();
       throw error;
@@ -393,6 +494,7 @@ class TenancyService {
       await this.audit(tx, actor, tenantId, 'tenant_quotas.updated', { profile: stored });
     });
     this.invalidateProfile(tenantId);
+    this.publishProfileInvalidation(tenantId);
     return { tenant_id: tenantId, quotas: normalized };
   }
   async setTenantEgress(actor, rawProfile) {
@@ -412,6 +514,7 @@ class TenancyService {
       await this.audit(tx, actor, tenantId, 'tenant_egress.updated', { profile: normalized });
     });
     this.invalidateProfile(tenantId);
+    this.publishProfileInvalidation(tenantId);
     return { tenant_id: tenantId, egress: normalized };
   }
 
@@ -471,6 +574,21 @@ class TenancyService {
     return rows.map(publicJob);
   }
   async runDueJobs(handlers, { limit = 10 } = {}) {
+    const run = this._runDueJobs(handlers, { limit });
+    this.jobsInFlight.add(run);
+    try { return await run; } finally { this.jobsInFlight.delete(run); }
+  }
+  async drainJobs(timeoutMs = 10000) {
+    if (!this.jobsInFlight.size) return { drained: true };
+    let timer;
+    const drained = await Promise.race([
+      Promise.allSettled([...this.jobsInFlight]).then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    clearTimeout(timer);
+    return { drained };
+  }
+  async _runDueJobs(handlers, { limit = 10 } = {}) {
     if (!this.database) return { ran: 0, succeeded: 0, failed: 0 };
     const bounded = Math.max(1, Math.min(Number(limit) || 10, 100));
     const claimed = await this.database.transaction(async (tx) => {
