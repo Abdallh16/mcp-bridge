@@ -42,7 +42,9 @@ test('identity lifecycle: roles, tokens, revocation, rotation, cross-tenant and 
     assert.equal(owner.role, 'owner');
     assert.ok(owner.scopes.includes('admin:users'));
     assert.equal(owner.grants[0].server_id, '*');
-    await rejectsCode(identity.authenticate(boot.token.slice(0, -1) + 'A'), 'UNAUTHORIZED');
+    const tamperedToken = boot.token.slice(0, -1) + (boot.token.endsWith('A') ? 'B' : 'A');
+    assert.notEqual(tamperedToken, boot.token);
+    await rejectsCode(identity.authenticate(tamperedToken), 'UNAUTHORIZED');
     await rejectsCode(identity.authenticate('mb_' + '0'.repeat(32) + '_' + 'A'.repeat(43)), 'UNAUTHORIZED');
 
     // Second tenant for cross-tenant guessing.
