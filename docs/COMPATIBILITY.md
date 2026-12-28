@@ -1,6 +1,6 @@
 # Compatibility matrix (Stage 7)
 
-Honest status as of `2.7.0-dx.1`. "Verified" means an automated test in
+Honest status as of `2.8.0-security.1`. "Verified" means an automated test in
 this repo exercised it; anything else is labelled as not tested rather
 than implied.
 

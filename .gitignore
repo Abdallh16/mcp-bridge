@@ -3,3 +3,5 @@ node_modules/
 .env.local
 mcp-bridge.config.json
 *.log
+*.tgz
+sbom.cdx.json

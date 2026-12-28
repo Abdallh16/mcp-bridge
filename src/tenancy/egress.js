@@ -93,7 +93,10 @@ const BLOCKED_IPV6_CIDRS = [
 
 function isBlockedIp(address) {
   if (typeof address !== 'string') return true;
-  const clean = address.replace(/^\[|\]$/g, '').split('%')[0];
+  // A zone ID (fe80::1%eth0, or a public address with %zone) names a
+  // local interface, never a public destination: block, do not strip.
+  if (address.includes('%')) return true;
+  const clean = address.replace(/^\[|\]$/g, '');
   if (net.isIPv4(clean)) return isBlockedIpv4(clean);
   if (net.isIPv6(clean)) {
     const value = ipv6ToBigInt(clean);
@@ -121,7 +124,11 @@ const isPrivateIp = isBlockedIp;
 // isBlockedIp classification.
 function normalizeHostname(hostname) {
   if (typeof hostname !== 'string' || !hostname || hostname.length > 253) return '';
-  let host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // No trimming: surrounding whitespace/control characters mean the
+  // caller and the wire would see different hosts. Zone IDs are
+  // rejected before the IP fast path (net.isIP accepts scoped IPv6).
+  if (/[\s\u0000-\u001f\u007f%]/.test(hostname)) return '';
+  let host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (host.endsWith('.')) host = host.slice(0, -1);
   if (net.isIP(host)) return host;
   if (!host || host.includes('%') || host.includes('_') || host.includes('..') ||
@@ -161,6 +168,9 @@ function normalizeOrigin(value, label = 'origin', { allowPrivate = false } = {})
     throw new Error(`${label} must be a public destination.`);
   }
   const port = url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${label} port is invalid.`);
+  }
   const hostPart = net.isIPv6(hostname) ? `[${hostname}]` : hostname;
   const defaultPort = url.protocol === 'https:' ? 443 : 80;
   return `${url.protocol}//${hostPart}${port === defaultPort ? '' : `:${port}`}`;
@@ -250,6 +260,9 @@ function assertEgressAllowed(url, profile, { allowPrivate = false, dynamic = fal
     fail('Only HTTPS destinations are allowed.');
   }
   const port = url.port ? Number(url.port) : (isHttps ? 443 : 80);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    fail('The destination port is invalid.');
+  }
   const hostPart = net.isIPv6(hostname) ? `[${hostname}]` : hostname;
   const defaultPort = isHttps ? 443 : 80;
   const origin = `${url.protocol}//${hostPart}${port === defaultPort ? '' : `:${port}`}`;

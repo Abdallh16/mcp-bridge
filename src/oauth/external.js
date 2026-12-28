@@ -53,7 +53,16 @@ class ExternalOidcVerifier {
     }
     const jwksUri = this.config.jwksUri || metadata.jwks_uri;
     let jwksUrl;
+    // Raw-string hygiene: URL parsing strips tabs/newlines, so a
+    // discovery document must not smuggle a different URI than declared.
+    if (typeof jwksUri !== 'string' || jwksUri.length > 2048 ||
+        /[\s\u0000-\u001f\u007f]/.test(jwksUri)) {
+      throw new OAuthError('AUTH_REQUIRED', 'External identity provider JWKS URI is invalid.', 502);
+    }
     try { jwksUrl = new URL(jwksUri); } catch {
+      throw new OAuthError('AUTH_REQUIRED', 'External identity provider JWKS URI is invalid.', 502);
+    }
+    if (jwksUrl.username || jwksUrl.password || jwksUrl.hash) {
       throw new OAuthError('AUTH_REQUIRED', 'External identity provider JWKS URI is invalid.', 502);
     }
     const issuerOrigin = new URL(issuer).origin;
@@ -69,7 +78,7 @@ class ExternalOidcVerifier {
         jwksUrl.hostname !== 'localhost' && jwksUrl.hostname !== '[::1]') {
       throw new OAuthError('AUTH_REQUIRED', 'External identity provider JWKS URI must be https.', 502);
     }
-    this.jwks = createRemoteJWKSet(new URL(jwksUri), {
+    this.jwks = createRemoteJWKSet(jwksUrl, {
       cacheMaxAge: 10 * 60000, cooldownDuration: 30000,
       ...(this.pinnedFetch ? { [customFetch]: this.pinnedFetch } : {}),
     });
@@ -82,9 +91,10 @@ class ExternalOidcVerifier {
       : Array.isArray(claims.scp) ? claims.scp
       : typeof claims.scp === 'string' ? claims.scp.split(/\s+/) : [];
     const mapped = [];
-    for (const scope of raw.filter(Boolean)) {
+    for (const scope of raw) {
+      if (typeof scope !== 'string' || !scope || scope.length > 256) continue;
       const target = this.config.scopeMap[scope] || scope;
-      mapped.push(target);
+      if (typeof target === 'string' && target) mapped.push(target);
     }
     return [...new Set(mapped)];
   }
@@ -135,9 +145,15 @@ class ExternalOidcVerifier {
       }));
     } catch { throw unauthorized(); }
     const nowSec = Math.floor(this.now().getTime() / 1000);
-    if (!claims.sub || typeof claims.exp !== 'number' || typeof claims.iat !== 'number') {
+    if (typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 512 ||
+        typeof claims.exp !== 'number' || typeof claims.iat !== 'number' ||
+        !Number.isFinite(claims.exp) || !Number.isFinite(claims.iat)) {
       throw unauthorized();
     }
+    if (claims.jti !== undefined &&
+        (typeof claims.jti !== 'string' || claims.jti.length > 512)) throw unauthorized();
+    if (claims.exp <= claims.iat ||
+        claims.iat > nowSec + this.config.clockToleranceSec) throw unauthorized();
     if (claims.exp - claims.iat > this.config.maxTokenLifetimeSec) throw unauthorized();
     if (claims.nbf && claims.nbf > nowSec + this.config.clockToleranceSec) throw unauthorized();
     if (await this.store.isExternalTokenRevoked(this.config.issuer,
@@ -149,7 +165,9 @@ class ExternalOidcVerifier {
     // (when the mapping restricts them). Role capping happens in identity.
     const scopes = mapping.scopes === null ? tokenScopes
       : tokenScopes.filter((s) => mapping.scopes.includes(s));
-    const clientId = String(claims.azp || claims.client_id || 'unknown-client');
+    const clientId = [claims.azp, claims.client_id]
+      .find((value) => typeof value === 'string' && value && value.length <= 512) ||
+      'unknown-client';
     const synthetic = await this.store.syntheticToken({
       tenantId: mapping.tenantId, userId: mapping.userId,
       key: `external:${this.config.issuer}:${claims.sub}:${clientId}`,

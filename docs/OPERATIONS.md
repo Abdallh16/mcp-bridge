@@ -1,4 +1,4 @@
-# Self-hosted operations guide (Stage 7)
+# Self-hosted operations guide (Stages 7–8)
 
 Acceptance walkthrough: a new operator can install, create a
 tenant/user/server, classify tools, approve a write, back up, restore
@@ -147,3 +147,21 @@ node scripts/cli.js egress show --org acme
 
 `doctor` reports config/permission/secret-reference/database/schema/
 Redis/public-URL problems by name and never prints secret values.
+
+## 8. Data lifecycle and incidents (Stage 8)
+
+```bash
+node scripts/cli.js data export --org acme --out ./acme-data.json
+node scripts/cli.js data purge --org acme          # dry-run counts
+node scripts/cli.js data purge --org acme --yes    # execute + audit
+node scripts/cli.js data delete-tenant --org acme  # dry-run plan
+node scripts/cli.js data delete-tenant --org acme --confirm-slug acme --yes
+npm run security-scan && npm run sbom
+```
+
+Retention defaults/floors, export shapes and deletion semantics
+(tombstone, shared users, backups, audit retention) are in
+`docs/DATA_LIFECYCLE.md`. Compromise/outage procedures and the drill
+list are in `docs/INCIDENT_RUNBOOK.md`. Schedule `data purge`, audit
+export/checkpoint archival and the security scan; review dry-run
+output after any retention-policy change.

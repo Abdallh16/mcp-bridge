@@ -26,8 +26,11 @@ const { Tracer, parseTraceparent } = require('./scaling/tracing');
 const { CircuitBreaker } = require('./scaling/resilience');
 const { createLogger } = require('./foundation/logger');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { parseJsonStrict } = require('./security/json');
+const { SseParser, parseSse } = require('./security/sse');
+const { ProxyHttpResponseParser } = require('./security/proxy-http');
 
-const VERSION = '2.7.0-dx.1';
+const VERSION = '2.8.0-security.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -55,7 +58,7 @@ function parsePositiveInt(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
 
 function parseJsonConfig(value, label) {
   if (!value) return undefined;
-  try { return JSON.parse(value); } catch { throw new Error(`${label} must contain valid JSON.`); }
+  try { return parseJsonStrict(value); } catch { throw new Error(`${label} must contain valid JSON without duplicate keys.`); }
 }
 function stringArray(value, label) {
   if (value === undefined) return undefined;
@@ -455,33 +458,6 @@ function assertJsonShape(value, config, label = 'JSON value') {
       for (const child of children) stack.push({ value: child, depth: current.depth + 1 });
     }
   }
-}
-
-function parseSse(text, expectedId, maxEvents = 1000) {
-  const blocks = text.split(/\r?\n\r?\n/);
-  if (blocks.length > maxEvents + 1) {
-    throw new BridgeError('REMOTE_TOOL_ERROR', 'Remote MCP returned too many SSE events.', 502);
-  }
-  const messages = [];
-  for (const block of blocks) {
-    const data = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trimStart())
-      .join('\n');
-    if (!data || data === '[DONE]') continue;
-    try {
-      messages.push(JSON.parse(data));
-    } catch {
-      // Ignore keep-alive or non-JSON events; a matching message is required.
-    }
-  }
-  if (expectedId !== undefined) {
-    return messages.find((message) => message && message.id === expectedId) || null;
-  }
-  return [...messages].reverse().find(
-    (message) => message && (message.result !== undefined || message.error !== undefined)
-  ) || null;
 }
 
 function sha256(value) {
@@ -1050,110 +1026,50 @@ function createGateway(userConfig = {}) {
 
       return await new Promise((resolve, reject) => {
         let settled = false;
-        let headerBuffer = Buffer.alloc(0);
         let response = null;
-        let mode = null; // chunked | length | close
-        let remaining = 0;
-        let chunkState = 'size';
-        let chunkRemaining = 0;
-        let lineBuffer = Buffer.alloc(0);
+        // Strict anti-smuggling parser (src/security/proxy-http.js):
+        // duplicate framing headers, CL+TE, non-chunked TE, obs-fold,
+        // control bytes, oversized heads/trailers/bodies and bytes
+        // after the body are all protocol errors. Decoded body bytes
+        // are capped inside the parser, and socket reads pause when
+        // the downstream consumer applies backpressure.
+        const parser = new ProxyHttpResponseParser({
+          maxBodyBytes: config.maxResponseBytes,
+        });
         const fail = (error) => {
           if (!settled) { settled = true; reject(error); }
           else response?.destroy?.(error);
         };
-        const finishBody = () => {
-          if (response && !response.destroyed && !response.writableEnded) response.end();
-          socket.destroy();
-        };
-        const feedBody = (chunk) => {
-          if (!chunk.length || !response || response.destroyed) return;
-          if (mode === 'length') {
-            const part = chunk.subarray(0, remaining);
-            if (part.length) response.write(part);
-            remaining -= part.length;
-            if (remaining <= 0) finishBody();
-            return;
-          }
-          if (mode === 'close') { response.write(chunk); return; }
-          // Incremental chunked transfer decoding.
-          let offset = 0;
-          while (offset < chunk.length) {
-            if (chunkState === 'size' || chunkState === 'trailer') {
-              const newline = chunk.indexOf(10, offset);
-              if (newline === -1) {
-                lineBuffer = Buffer.concat([lineBuffer, chunk.subarray(offset)]);
-                if (lineBuffer.length > 8192) throw new Error('Invalid chunked upstream response.');
-                return;
+        const handleEvents = (events) => {
+          for (const event of events) {
+            if (event.type === 'headers') {
+              response = new PassThrough();
+              response.statusCode = event.statusCode;
+              response.headers = event.headers;
+              const destroyResponse = response.destroy.bind(response);
+              response.destroy = (error) => {
+                socket.destroy(error); return destroyResponse(error);
+              };
+              activeRequest = response;
+              if (!settled) { settled = true; resolve(response); }
+            } else if (event.type === 'body') {
+              if (response && !response.destroyed) {
+                if (!response.write(event.chunk)) {
+                  socket.pause();
+                  response.once('drain', () => socket.resume());
+                }
               }
-              const line = Buffer.concat([lineBuffer, chunk.subarray(offset, newline)]).toString('latin1').replace(/\r$/, '');
-              lineBuffer = Buffer.alloc(0);
-              offset = newline + 1;
-              if (chunkState === 'trailer') {
-                if (line === '') { finishBody(); return; }
-                continue;
+            } else if (event.type === 'end') {
+              if (response && !response.destroyed && !response.writableEnded) {
+                response.end();
               }
-              const sizeText = line.split(';', 1)[0].trim();
-              if (!/^[0-9a-f]+$/i.test(sizeText)) throw new Error('Invalid chunked upstream response.');
-              chunkRemaining = Number.parseInt(sizeText, 16);
-              if (!Number.isSafeInteger(chunkRemaining) || chunkRemaining > config.maxResponseBytes) {
-                throw new Error('Invalid chunked upstream response.');
-              }
-              chunkState = chunkRemaining === 0 ? 'trailer' : 'data';
-            } else if (chunkState === 'data') {
-              const take = Math.min(chunkRemaining, chunk.length - offset);
-              if (take > 0) response.write(chunk.subarray(offset, offset + take));
-              chunkRemaining -= take;
-              offset += take;
-              if (chunkRemaining === 0) chunkState = 'crlf';
-            } else if (chunkState === 'crlf') {
-              // Consume the CRLF after chunk data, tolerating a split pair.
-              while (offset < chunk.length && (chunk[offset] === 13 || chunk[offset] === 10)) {
-                const byte = chunk[offset++];
-                if (byte === 10) { chunkState = 'size'; break; }
-              }
-              if (chunkState === 'crlf') return;
+              socket.destroy();
             }
           }
         };
         socket.on('data', (chunk) => {
-          try {
-            if (response) { feedBody(chunk); return; }
-            headerBuffer = Buffer.concat([headerBuffer, chunk]);
-            if (headerBuffer.length > 64 * 1024) throw new Error('Upstream response headers are too large.');
-            const split = headerBuffer.indexOf('\r\n\r\n');
-            if (split === -1) return;
-            const head = headerBuffer.subarray(0, split).toString('latin1');
-            const rest = headerBuffer.subarray(split + 4);
-            headerBuffer = Buffer.alloc(0);
-            const lines = head.split('\r\n');
-            const statusMatch = /^HTTP\/1\.[01] ([0-9]{3})(?: |$)/.exec(lines[0]);
-            if (!statusMatch) throw new Error('Invalid upstream HTTP response.');
-            const responseHeaders = {};
-            for (const line of lines.slice(1)) {
-              const colon = line.indexOf(':');
-              if (colon <= 0) throw new Error('Invalid upstream HTTP response header.');
-              const name = line.slice(0, colon).trim().toLowerCase();
-              const value = line.slice(colon + 1).trim();
-              responseHeaders[name] = responseHeaders[name] ? `${responseHeaders[name]}, ${value}` : value;
-            }
-            response = new PassThrough();
-            response.statusCode = Number(statusMatch[1]);
-            response.headers = responseHeaders;
-            const destroyResponse = response.destroy.bind(response);
-            response.destroy = (error) => { socket.destroy(error); return destroyResponse(error); };
-            activeRequest = response;
-            const transferEncoding = String(responseHeaders['transfer-encoding'] || '').toLowerCase();
-            const contentLength = Number(responseHeaders['content-length']);
-            if (transferEncoding.includes('chunked')) mode = 'chunked';
-            else if (Number.isFinite(contentLength) && contentLength >= 0) { mode = 'length'; remaining = contentLength; }
-            else mode = 'close';
-            if (!settled) { settled = true; resolve(response); }
-            if (mode === 'length' && remaining === 0) finishBody();
-            else if (rest.length) feedBody(rest);
-          } catch (error) {
-            socket.destroy(error);
-            fail(error);
-          }
+          try { handleEvents(parser.push(chunk)); }
+          catch (error) { socket.destroy(error); fail(error); }
         });
         socket.once('error', fail);
         socket.once('close', () => {
@@ -1163,8 +1079,8 @@ function createGateway(userConfig = {}) {
             error.code = 'BRIDGE_PROXY_CLOSED';
             fail(error);
           } else if (response && !response.destroyed && !response.writableEnded) {
-            if (mode === 'close') response.end();
-            else response.destroy(new Error('Upstream connection closed early.'));
+            try { handleEvents(parser.eof()); }
+            catch (error) { response.destroy(error); }
           }
         });
         socket.write(requestHead);
@@ -1311,7 +1227,7 @@ function createGateway(userConfig = {}) {
       ? response[Symbol.asyncIterator]()
       : (async function* () { yield Buffer.from(String(response.body ?? '')); })();
     const decoder = new TextDecoder();
-    let buffer = '';
+    const parser = new SseParser();
     let total = 0;
     let events = 0;
     let onAbort;
@@ -1323,21 +1239,25 @@ function createGateway(userConfig = {}) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
     const parseBlock = (block) => {
-      const data = block.split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trimStart()).join('\n');
-      if (!data || data === '[DONE]') return undefined;
+      // Every dispatched block counts against the event cap, including
+      // empty/comment-shaped ones, so floods cannot hide behind data
+      // that never parses.
       events += 1;
       if (events > config.maxSseEvents) {
         metrics.inc('sse_events_total', { outcome: 'too_many' });
         throw new BridgeError('REMOTE_TOOL_ERROR', 'Remote MCP returned too many SSE events.', 502);
       }
+      if (Buffer.byteLength(block.data) > scaling.maxSseEventBytes) {
+        throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP SSE event exceeded the configured size limit.', 502);
+      }
+      if (!block.data || block.data === '[DONE]') return undefined;
       let message;
-      try { message = JSON.parse(data); }
+      try { message = parseJsonStrict(block.data); }
       catch { metrics.inc('sse_events_total', { outcome: 'invalid' }); return undefined; }
-      const matched = expectedId !== undefined
-        ? message && message.id === expectedId
-        : message && (message.result !== undefined || message.error !== undefined);
+      const matched = message && typeof message === 'object' && !Array.isArray(message) &&
+        (expectedId !== undefined
+          ? message.id === expectedId
+          : (message.result !== undefined || message.error !== undefined));
       metrics.inc('sse_events_total', { outcome: matched ? 'matched' : 'notification' });
       return matched ? message : undefined;
     };
@@ -1364,17 +1284,11 @@ function createGateway(userConfig = {}) {
         if (total > config.maxResponseBytes) {
           throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP response exceeded the configured size limit.', 502);
         }
-        buffer += decoder.decode(chunk, { stream: true });
-        if (buffer.length > scaling.maxSseEventBytes && !/\r?\n\r?\n/.test(buffer)) {
+        const blocks = parser.push(decoder.decode(chunk, { stream: true }));
+        if (parser.pendingBytes > scaling.maxSseEventBytes) {
           throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP SSE event exceeded the configured size limit.', 502);
         }
-        let boundary;
-        while ((boundary = /\r?\n\r?\n/.exec(buffer)) !== null) {
-          const block = buffer.slice(0, boundary.index);
-          buffer = buffer.slice(boundary.index + boundary[0].length);
-          if (Buffer.byteLength(block) > scaling.maxSseEventBytes) {
-            throw new BridgeError('REMOTE_RESPONSE_TOO_LARGE', 'The remote MCP SSE event exceeded the configured size limit.', 502);
-          }
+        for (const block of blocks) {
           const matched = parseBlock(block);
           if (matched !== undefined) {
             // Early termination: stop pulling from the upstream instead
@@ -1385,9 +1299,8 @@ function createGateway(userConfig = {}) {
           }
         }
       }
-      buffer += decoder.decode();
-      if (buffer.trim()) {
-        const matched = parseBlock(buffer);
+      for (const block of [...parser.push(decoder.decode()), ...parser.end()]) {
+        const matched = parseBlock(block);
         if (matched !== undefined) return matched;
       }
       return null;
@@ -1501,12 +1414,12 @@ function createGateway(userConfig = {}) {
       const contentType = String(headerValue('content-type') || '');
       let data;
       if (contentType.includes('text/event-stream')) {
-        data = parseSse(text, payload.id, config.maxSseEvents);
+        data = parseSse(text, payload.id, config.maxSseEvents, scaling.maxSseEventBytes);
       } else {
         try {
-          data = JSON.parse(text);
+          data = parseJsonStrict(text);
         } catch {
-          data = parseSse(text, payload.id, config.maxSseEvents);
+          data = parseSse(text, payload.id, config.maxSseEvents, scaling.maxSseEventBytes);
         }
       }
       if (options.expectJsonRpc === false) {
@@ -2751,7 +2664,8 @@ function createGateway(userConfig = {}) {
     if (method==='ping') return {result:{}};
     if (method==='tools/list') return {result:{tools:META_TOOLS}};
     if (method==='tools/call') {
-      if(typeof params.name!=='string') throw new BridgeError('INVALID_ARGUMENTS','tool name is required.');
+      if(typeof params.name!=='string'||!params.name||params.name.length>256) throw new BridgeError('INVALID_ARGUMENTS','tool name is required.');
+      if(params.arguments!==undefined&&(!params.arguments||typeof params.arguments!=='object'||Array.isArray(params.arguments))) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object when provided.');
       try { return {result:await executeMetaTool(principal,params.name,params.arguments||{},signal)}; }
       catch(error) {
         if(error?.type==='CLIENT_ABORTED') throw error;
@@ -2974,9 +2888,12 @@ function createGateway(userConfig = {}) {
     if (!text) return {};
     let parsed;
     try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new BridgeError('INVALID_JSON', 'Request body must be valid JSON.');
+      parsed = parseJsonStrict(text);
+    } catch (error) {
+      throw new BridgeError('INVALID_JSON',
+        error.message.includes('Duplicate')
+          ? 'Request body must not contain duplicate JSON keys.'
+          : 'Request body must be valid JSON.');
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new BridgeError('INVALID_ARGUMENTS', 'Request body must be a JSON object.');
@@ -3055,14 +2972,45 @@ function createGateway(userConfig = {}) {
     // ---- Stage 4 gateway OAuth routes -----------------------------------
     const secureCookie = Boolean(req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https');
     async function readFormBody(request) {
+      const contentType = request.headers['content-type'] || '';
+      if (!/^application\/x-www-form-urlencoded(?:\s*;.*)?$/i.test(contentType)) {
+        throw new BridgeError('INVALID_ARGUMENTS',
+          'Content-Type must be application/x-www-form-urlencoded.', 415);
+      }
       const chunks = []; let total = 0;
-      for await (const chunk of request) {
-        total += chunk.length;
-        if (total > 65536) throw new BridgeError('REQUEST_TOO_LARGE', 'Form body too large.', 413);
-        chunks.push(chunk);
+      const deadline = Date.now() + config.bodyTimeoutMs;
+      const iterator = request[Symbol.asyncIterator]();
+      let timer;
+      const interrupted = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new BridgeError(
+          'REQUEST_TIMEOUT', 'Form body was not received in time.', 408)),
+        Math.max(0, deadline - Date.now()));
+        timer.unref?.();
+      });
+      interrupted.catch(() => {});
+      try {
+        for (;;) {
+          const step = await Promise.race([iterator.next(), interrupted]);
+          if (step.done) break;
+          total += step.value.length;
+          if (total > 65536) throw new BridgeError('REQUEST_TOO_LARGE', 'Form body too large.', 413);
+          chunks.push(step.value);
+        }
+      } finally {
+        clearTimeout(timer);
+        try { iterator.return?.()?.catch?.(() => {}); } catch { /* ignore */ }
       }
       const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-      return Object.fromEntries(params.entries());
+      const form = {};
+      for (const [key, value] of params.entries()) {
+        // Duplicate form fields are ambiguous (first-wins vs last-wins
+        // parsers disagree); OAuth interaction fields are single-valued.
+        if (Object.hasOwn(form, key)) {
+          throw new BridgeError('INVALID_ARGUMENTS', 'Duplicate form fields are not allowed.');
+        }
+        form[key] = value;
+      }
+      return form;
     }
     if (req.method === 'GET' && config.oauth.mode !== 'off' &&
         ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].includes(url.pathname)) {
@@ -3329,7 +3277,7 @@ account. You can close this tab.</p></body></html>`);
       if (isAdminApi) {
         try {
           const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams, { store: config.foundation?.oauthStore, vault: config.foundation?.vault,
-            tenancy, audit: config.foundation?.audit,
+            tenancy, audit: config.foundation?.audit, lifecycle: config.foundation?.lifecycle,
             servers: config.rawServers?.length ? config.rawServers : config.servers,
             gatewayVersion: VERSION,
             schemaVersion: config.foundation?.mode === 'product' ? 6 : null,
@@ -3341,6 +3289,16 @@ account. You can close this tab.</p></body></html>`);
             message: status >= 500 ? 'Internal server error.' : redactSecrets(error.message || 'Request failed.', [config.token]).slice(0,500) } },
             status === 401 ? { 'www-authenticate': wwwAuthenticate() } : {});
         }
+      }
+      // JSON-RPC ids are strings, numbers or null. Object/array/boolean
+      // ids are ambiguous across parsers and are never reflected back.
+      if (body.id !== undefined && body.id !== null &&
+          typeof body.id !== 'string' &&
+          !(typeof body.id === 'number' && Number.isFinite(body.id))) {
+        throw new BridgeError('INVALID_ARGUMENTS', 'id must be a string, number or null.');
+      }
+      if (typeof body.id === 'string' && body.id.length > 512) {
+        throw new BridgeError('INVALID_ARGUMENTS', 'id is too long.');
       }
       rpcId = body.id === undefined ? null : body.id;
       if (body.jsonrpc !== undefined && body.jsonrpc !== '2.0') {

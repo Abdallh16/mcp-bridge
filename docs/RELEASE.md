@@ -3,9 +3,12 @@
 ## Versioning
 
 - Gateway releases use SemVer with a stage suffix while pre-1.0-product:
-  `2.7.0-dx.1` (package.json `version` and `VERSION` in `src/server.js`
-  must match; a test enforces it). The suffix drops at the first
-  production-ready claim, which is gated on Stage 8 — not before.
+  `2.8.0-security.1` (package.json `version` and `VERSION` in
+  `src/server.js` must match; a test enforces it). Stage 8 completed the
+  security gate, but the suffix stays until the operator decisions in
+  `docs/RELEASE_READINESS.md` (merge, license/positioning, live client
+  verification, `npm audit`, Docker build) are taken — the gate report
+  deliberately does not make an unqualified production-ready claim.
 - Admin API is path-versioned (`/api/v1`). Breaking changes require a new
   path version; additive fields/endpoints may land in v1. Clients should
   read `GET /api/v1/version` and tolerate unknown fields.
@@ -38,8 +41,8 @@ for legacy writes); that is announced in the changelog, not silent.
 - The Docker image installs production dependencies only; dev tools
   (PGlite, MCP SDK) are excluded. Pin the image by digest in production.
 - No mandatory paid service for self-hosting. License is MIT and
-  unchanged by Stage 7; commercial packaging/positioning is a Stage 8
-  decision, and nothing here publishes to Agensi or npm.
+  unchanged by Stage 7; commercial packaging/positioning is an operator
+  decision after Stage 8 (see `docs/RELEASE_READINESS.md`), and nothing here publishes to Agensi or npm.
 
 ## Upgrade / rollback
 

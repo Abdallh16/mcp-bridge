@@ -103,8 +103,21 @@ test('live public MCP servers through the gateway (gated)', {
   try {
     client = await sdkClient(port);
     for (const server of LIVE_SERVERS) {
-      const search = await client.callTool({ name: 'search_tools',
-        arguments: { server_id: server.id, query: server.query, limit: 5 } });
+      // Live public upstreams intermittently fail their first catalog
+      // fetch (observed since Stage 2: DeepWiki/Context7 first search
+      // unavailable, retry succeeds). Bounded retry distinguishes that
+      // flakiness from a real gateway regression; a server that never
+      // returns tools still fails.
+      let search;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        search = await client.callTool({ name: 'search_tools',
+          arguments: { server_id: server.id, query: server.query, limit: 5 } });
+        if (search.structuredContent?.results?.length > 0) break;
+        console.log(`live compat ${server.id}: attempt ${attempt} returned ` +
+          `${search.structuredContent?.results?.length ?? 0} tools ` +
+          `(unavailable_servers=${search.structuredContent?.unavailable_servers ?? '?'})`);
+        await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      }
       assert.equal(search.isError, false,
         `${server.id} search failed: ${JSON.stringify(search).slice(0, 300)}`);
       assert.ok(search.structuredContent.results.length > 0,

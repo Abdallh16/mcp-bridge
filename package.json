@@ -1,6 +1,6 @@
 {
   "name": "mcp-bridge",
-  "version": "2.7.0-dx.1",
+  "version": "2.8.0-security.1",
   "description": "Secure self-hosted multi-server MCP gateway with lazy tool discovery, per-user policies and OAuth",
   "license": "MIT",
   "private": true,
@@ -30,12 +30,14 @@
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/cli.js && node --check scripts/load-test.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js src/admin/*.js; do node --check \"$f\" || exit 1; done && node --test",
+    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && node --check scripts/cli.js && node --check scripts/load-test.js && node --check scripts/security-scan.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js src/tenancy/*.js src/scaling/*.js src/admin/*.js src/security/*.js src/lifecycle/*.js; do node --check \"$f\" || exit 1; done && node --test",
     "migrate": "node scripts/migrate.js",
     "admin": "node scripts/admin.js",
     "load-test": "node scripts/load-test.js",
     "cli": "node scripts/cli.js",
-    "doctor": "node scripts/cli.js doctor"
+    "doctor": "node scripts/cli.js doctor",
+    "security-scan": "node scripts/security-scan.js",
+    "sbom": "node scripts/security-scan.js --sbom sbom.cdx.json"
   },
   "dependencies": {
     "jose": "6.3.1",
