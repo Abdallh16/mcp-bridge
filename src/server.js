@@ -343,7 +343,6 @@ async function resolveEndpoint(rawEndpoint, options) {
             () => reject(new BridgeError('TIMEOUT', 'The MCP endpoint hostname lookup timed out.', 504)),
             timeoutMs
           );
-          timer.unref?.();
         }),
         ...(signal
           ? [new Promise((_, reject) => {
@@ -674,7 +673,7 @@ function createGateway(userConfig = {}) {
               for (const state of registry.values()) {
                 const hash = crypto.createHash('sha256').update(state.cacheKey).digest('hex');
                 if (hash === message.keyHash) {
-                  invalidateCatalog(state); state.catalogExpiresAt = 0;
+                  invalidateCatalog(state, { publish: false }); state.catalogExpiresAt = 0;
                 }
               }
             }
@@ -937,7 +936,6 @@ function createGateway(userConfig = {}) {
       () => interrupt('BRIDGE_TIMEOUT', 'Remote request timed out.'),
       Math.max(1, deadline - Date.now())
     );
-    timer.unref?.();
     if (signal) {
       onAbort = () => interrupt('BRIDGE_CLIENT_ABORT', 'Client disconnected.');
       if (signal.aborted) queueMicrotask(onAbort);
@@ -1171,7 +1169,6 @@ function createGateway(userConfig = {}) {
         () => reject(new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504)),
         Math.max(0, remaining)
       );
-      timer.unref?.();
       if (signal) {
         onAbort = () => reject(new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499));
         signal.addEventListener('abort', onAbort, { once: true });
@@ -1275,7 +1272,6 @@ function createGateway(userConfig = {}) {
                 ? 'The remote MCP request timed out.'
                 : 'The remote MCP SSE stream stalled.', Date.now() >= deadline ? 504 : 502)),
             Math.max(0, idleMs));
-            timer.unref?.();
           }),
         ]).finally(() => clearTimeout(timer));
         if (step.done) break;
@@ -2846,7 +2842,6 @@ function createGateway(userConfig = {}) {
         error.destroyRequest = true;
         reject(error);
       }, Math.max(0, deadline - Date.now()));
-      timer.unref?.();
       if (signal) {
         onAbort = () => {
           const error = new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
@@ -2985,7 +2980,6 @@ function createGateway(userConfig = {}) {
         timer = setTimeout(() => reject(new BridgeError(
           'REQUEST_TIMEOUT', 'Form body was not received in time.', 408)),
         Math.max(0, deadline - Date.now()));
-        timer.unref?.();
       });
       interrupted.catch(() => {});
       try {
