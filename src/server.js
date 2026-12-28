@@ -2,12 +2,14 @@
 
 const crypto = require('node:crypto');
 const dns = require('node:dns').promises;
+const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const tls = require('node:tls');
 
-const VERSION = '1.0.0';
+const VERSION = '2.0.0';
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -31,12 +33,98 @@ function parsePositiveInt(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
   return Math.min(parsed, maximum);
 }
 
+
+function parseJsonConfig(value, label) {
+  if (!value) return undefined;
+  try { return JSON.parse(value); } catch { throw new Error(`${label} must contain valid JSON.`); }
+}
+function stringArray(value, label) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 500 || value.some(v=>typeof v!=='string'||!v||v.length>256)) throw new Error(`${label} must be an array of short strings.`);
+  return [...value];
+}
+function normalizePolicy(raw={}, label='policy') {
+  if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error(`${label} must be an object.`);
+  const writePolicy = raw.writePolicy ?? raw.write_policy ?? 'confirm';
+  if (!['allow','confirm','deny'].includes(writePolicy)) throw new Error(`${label}.writePolicy must be allow, confirm or deny.`);
+  return {
+    readOnly: Boolean(raw.readOnly ?? raw.read_only ?? false),
+    writePolicy,
+    allowServers: stringArray(raw.allowServers ?? raw.allow_servers, `${label}.allowServers`),
+    denyServers: stringArray(raw.denyServers ?? raw.deny_servers, `${label}.denyServers`) || [],
+    allowTools: stringArray(raw.allowTools ?? raw.allow_tools, `${label}.allowTools`),
+    denyTools: stringArray(raw.denyTools ?? raw.deny_tools, `${label}.denyTools`) || [],
+    allowDynamicServers: Boolean(raw.allowDynamicServers ?? raw.allow_dynamic_servers ?? false),
+  };
+}
+function normalizeUsers(raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length>1000) throw new Error('users must be an array.');
+  const ids=new Set(), tokens=new Set();
+  return raw.map((u,i)=>{
+    if(!u||typeof u!=='object'||Array.isArray(u)) throw new Error(`users[${i}] must be an object.`);
+    const id=String(u.id||''); const token=String(u.token||'');
+    if(!/^[A-Za-z0-9._-]{1,64}$/.test(id)||ids.has(id)) throw new Error(`users[${i}].id is invalid or duplicated.`);
+    if(token.length<24||token.length>4096||tokens.has(token)) throw new Error(`users[${i}].token is invalid or duplicated.`);
+    ids.add(id); tokens.add(token);
+    return {id,token,policy:normalizePolicy(u.policy||u,`users[${i}].policy`)};
+  });
+}
+function normalizeServers(raw, env={}) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length>200) throw new Error('servers must be an array.');
+  const ids=new Set();
+  return raw.map((srv,i)=>{
+    if(!srv||typeof srv!=='object'||Array.isArray(srv)) throw new Error(`servers[${i}] must be an object.`);
+    const id=String(srv.id||'');
+    if(!/^[A-Za-z0-9._-]{1,64}$/.test(id)||ids.has(id)) throw new Error(`servers[${i}].id is invalid or duplicated.`);
+    ids.add(id);
+    if(typeof srv.endpoint!=='string'||!srv.endpoint) throw new Error(`servers[${i}].endpoint is required.`);
+    const headers={...(srv.headers||{})};
+    for(const [name,envName] of Object.entries(srv.headersEnv||srv.headers_env||{})) {
+      if(typeof envName!=='string'||!env[envName]) throw new Error(`servers[${i}] references a missing environment secret.`);
+      headers[name.toLowerCase()]=env[envName];
+    }
+    // sanitize later in gateway; here only shape
+    let oauth;
+    if(srv.oauth){
+      const o=srv.oauth; if(!o||typeof o!=='object'||Array.isArray(o)) throw new Error(`servers[${i}].oauth must be an object.`);
+      const secretEnv=o.clientSecretEnv||o.client_secret_env;
+      oauth={
+        issuer:o.issuer, authorizationEndpoint:o.authorizationEndpoint||o.authorization_endpoint,
+        tokenEndpoint:o.tokenEndpoint||o.token_endpoint, clientId:o.clientId||o.client_id,
+        clientSecret: secretEnv?env[secretEnv]:o.clientSecret,
+        redirectUri:o.redirectUri||o.redirect_uri, scopes:stringArray(o.scopes,`servers[${i}].oauth.scopes`)||[],
+        resource:o.resource, grantType:o.grantType||o.grant_type,
+        refreshToken: o.refreshTokenEnv?env[o.refreshTokenEnv]:o.refreshToken,
+      };
+      if(secretEnv&&!oauth.clientSecret) throw new Error(`servers[${i}] references a missing OAuth secret.`);
+      if(o.refreshTokenEnv&&!oauth.refreshToken) throw new Error(`servers[${i}] references a missing OAuth refresh token.`);
+    }
+    return {id,name:String(srv.name||id).slice(0,128),description:String(srv.description||'').slice(0,1000),endpoint:srv.endpoint,headers,oauth,
+      timeoutMs:srv.timeoutMs?parsePositiveInt(srv.timeoutMs,30000,300000):undefined,
+      maxConcurrent:srv.maxConcurrent?parsePositiveInt(srv.maxConcurrent,5,1000):undefined,
+      policy:normalizePolicy(srv.policy||{},`servers[${i}].policy`)};
+  });
+}
+function loadFileConfig(env) {
+  let raw;
+  if(env.MCP_BRIDGE_CONFIG_JSON) raw=parseJsonConfig(env.MCP_BRIDGE_CONFIG_JSON,'MCP_BRIDGE_CONFIG_JSON');
+  else if(env.MCP_BRIDGE_CONFIG) {
+    let text; try{text=fs.readFileSync(env.MCP_BRIDGE_CONFIG,'utf8');}catch{throw new Error('MCP_BRIDGE_CONFIG could not be read.');}
+    if(Buffer.byteLength(text)>1024*1024) throw new Error('MCP_BRIDGE_CONFIG is too large.');
+    raw=parseJsonConfig(text,'MCP_BRIDGE_CONFIG');
+  }
+  if(raw!==undefined && (!raw||typeof raw!=='object'||Array.isArray(raw))) throw new Error('Gateway config must be a JSON object.');
+  return raw||{};
+}
+
 function configFromEnv(env = process.env) {
   const production = env.NODE_ENV === 'production';
   const token = env.MCP_BRIDGE_TOKEN || '';
   const allowUnauthenticated = parseBoolean(env.MCP_BRIDGE_ALLOW_UNAUTHENTICATED, false);
 
-  if (production && !token && !allowUnauthenticated) {
+  if (production && !token && !allowUnauthenticated && !env.MCP_BRIDGE_USERS_JSON && !env.MCP_BRIDGE_CONFIG && !env.MCP_BRIDGE_CONFIG_JSON) {
     throw new Error(
       'MCP_BRIDGE_TOKEN is required in production. Set a long random token, ' +
       'or explicitly set MCP_BRIDGE_ALLOW_UNAUTHENTICATED=true for a private deployment.'
@@ -50,7 +138,18 @@ function configFromEnv(env = process.env) {
     throw new Error('MCP_BRIDGE_PROTOCOL_VERSION must look like YYYY-MM-DD.');
   }
 
+  const fileConfig = loadFileConfig(env);
+  const users = normalizeUsers(parseJsonConfig(env.MCP_BRIDGE_USERS_JSON,'MCP_BRIDGE_USERS_JSON') ?? fileConfig.users);
+  const servers = normalizeServers(fileConfig.servers, env);
+  if (production && !token && users.length===0 && !allowUnauthenticated) throw new Error('MCP_BRIDGE_TOKEN or configured users are required in production.');
   return {
+    users, servers,
+    policy: normalizePolicy(fileConfig.policy || {}, 'policy'),
+    catalogTtlMs: parsePositiveInt(env.MCP_BRIDGE_CATALOG_TTL_MS, 300000, 86400000),
+    maxCatalogItems: parsePositiveInt(env.MCP_BRIDGE_MAX_CATALOG_ITEMS, 2000, 20000),
+    maxSearchResults: parsePositiveInt(env.MCP_BRIDGE_MAX_SEARCH_RESULTS, 20, 100),
+    auditEnabled: parseBoolean(env.MCP_BRIDGE_AUDIT_ENABLED, true),
+    auditFile: env.MCP_BRIDGE_AUDIT_FILE || '', auditStdout: parseBoolean(env.MCP_BRIDGE_AUDIT_STDOUT,false),
     host: env.HOST || '127.0.0.1',
     port: parsePositiveInt(env.PORT, 10000, 65535),
     token,
@@ -442,6 +541,9 @@ function createGateway(userConfig = {}) {
     maxSseEvents: 1000,
     cleanupIntervalMs: 60_000,
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
+    users: [], servers: [], policy: normalizePolicy({}, 'policy'),
+    catalogTtlMs: 300000, maxCatalogItems: 2000, maxSearchResults: 20,
+    auditEnabled: true, auditFile: '', auditLog: null,
     dnsLookup: dns.lookup,
     transportImpl: null,
     tlsCa: undefined,
@@ -449,7 +551,13 @@ function createGateway(userConfig = {}) {
     ...userConfig,
   };
 
+  config.users = normalizeUsers(config.users);
+  config.servers = normalizeServers(config.servers, {});
+  config.policy = normalizePolicy(config.policy || {}, 'policy');
   const sessions = new Map();
+  const clientSessions = new Map();
+  const registries = new Map();
+  const oauthFlows = new Map();
   const rateBuckets = new Map();
   const concurrentByClient = new Map();
   let concurrentRequests = 0;
@@ -464,6 +572,8 @@ function createGateway(userConfig = {}) {
     for (const [key, bucket] of rateBuckets) {
       if (bucket.resetAt <= now) rateBuckets.delete(key);
     }
+    for (const [id, session] of clientSessions) if (session.expiresAt <= now) clientSessions.delete(id);
+    for (const [state, flow] of oauthFlows) if (flow.expiresAt <= now) oauthFlows.delete(state);
     for (const [key, count] of concurrentByClient) {
       if (count <= 0) concurrentByClient.delete(key);
     }
@@ -473,13 +583,19 @@ function createGateway(userConfig = {}) {
   cleanupTimer.unref?.();
 
   function principalFor(req) {
-    if (!config.token) return { id: 'unauthenticated', authenticated: false };
     const header = req.headers.authorization || '';
     const match = /^Bearer[ \t]+([^\s]+)$/i.exec(header);
-    if (!match || match[1].length > 4096 || !timingSafeEqual(match[1], config.token)) {
-      throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
+    if (match && match[1].length <= 4096) {
+      // Check every configured token without early exit on match position.
+      let found = null;
+      for (const user of config.users) if (timingSafeEqual(match[1], user.token)) found = user;
+      if (found) return { id: found.id, authenticated: true, policy: found.policy };
+      if (config.token && timingSafeEqual(match[1], config.token)) {
+        return { id: 'legacy:' + sha256(config.token).toString('hex'), authenticated: true, policy: config.policy };
+      }
     }
-    return { id: sha256(config.token).toString('hex'), authenticated: true };
+    if (!config.token && config.users.length === 0) return { id: 'unauthenticated', authenticated: false, policy: config.policy };
+    throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
   }
 
   function clientKey(req) {
@@ -527,9 +643,9 @@ function createGateway(userConfig = {}) {
   // One pinned HTTP(S) request: DNS was resolved and validated once, and the
   // socket connects to that exact address. TLS SNI and certificate identity
   // still use the original hostname, and the Host header is preserved.
-  function pinnedRequest({ resolved, address, headers, body, signal, deadline }) {
+  function pinnedRequest({ resolved, address, headers, body, signal, deadline, method = 'POST' }) {
     if (config.transportImpl) {
-      return config.transportImpl({ resolved, address, headers, body, signal, deadline });
+      return config.transportImpl({ resolved, address, headers, body, signal, deadline, method });
     }
     const { url, hostname } = resolved;
     const isHttps = url.protocol === 'https:';
@@ -553,9 +669,9 @@ function createGateway(userConfig = {}) {
           family: address.family,
           port: url.port ? Number(url.port) : (isHttps ? 443 : 80),
           path: `${url.pathname}${url.search}`,
-          method: 'POST',
+          method,
           agent: false,
-          headers: { ...headers, host: hostHeader, 'content-length': Buffer.byteLength(body) },
+          headers: { ...headers, host: hostHeader, ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) },
           ...(isHttps
             ? {
                 servername: net.isIP(hostname) ? undefined : hostname,
@@ -605,7 +721,7 @@ function createGateway(userConfig = {}) {
         fail(error);
       });
       request.on('close', cleanupPinned);
-      request.end(body);
+      request.end(body || undefined);
     });
   }
 
@@ -677,20 +793,21 @@ function createGateway(userConfig = {}) {
     return Buffer.concat(chunks).toString('utf8');
   }
 
-  async function remoteRequest(sessionLike, payload, signal) {
-    const deadline = Date.now() + config.requestTimeoutMs;
+  async function remoteRequest(sessionLike, payload, signal, options = {}) {
+    const deadline = Date.now() + (options.timeoutMs || sessionLike.timeoutMs || config.requestTimeoutMs);
     // Resolve and validate on every request, then pin the socket to a
     // validated address. A later DNS answer that turns private is rejected
     // before connecting, and the transport never re-resolves the hostname.
     const resolved = await resolveEndpoint(sessionLike.endpoint, { ...config, signal, deadline });
     const headers = {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
+      'content-type': options.contentType || 'application/json',
+      accept: options.accept || 'application/json, text/event-stream',
       ...sessionLike.headers,
+      ...(options.headers || {}),
     };
     if (sessionLike.sessionId) headers['mcp-session-id'] = sessionLike.sessionId;
     if (sessionLike.protocolVersion) headers['mcp-protocol-version'] = sessionLike.protocolVersion;
-    const body = JSON.stringify(payload);
+    const body = options.rawBody !== undefined ? options.rawBody : JSON.stringify(payload);
 
     let lastConnectError = null;
     // Try at most four validated addresses, and only fall through on a
@@ -701,7 +818,7 @@ function createGateway(userConfig = {}) {
       }
       let response;
       try {
-        response = await pinnedRequest({ resolved, address, headers, body, signal, deadline });
+        response = await pinnedRequest({ resolved, address, headers, body, signal, deadline, method: options.method || 'POST' });
       } catch (error) {
         if (error?.code === 'BRIDGE_TIMEOUT') {
           throw new BridgeError('TIMEOUT', 'The remote MCP request timed out.', 504);
@@ -758,6 +875,10 @@ function createGateway(userConfig = {}) {
         } catch {
           data = parseSse(text, payload.id, config.maxSseEvents);
         }
+      }
+      if (options.expectJsonRpc === false) {
+        assertJsonShape(data, config, 'Remote response');
+        return { data, sessionId, status, headers: responseHeaders };
       }
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         throw new BridgeError('REMOTE_TOOL_ERROR', 'Remote MCP returned an invalid JSON-RPC response.', 502);
@@ -899,7 +1020,393 @@ function createGateway(userConfig = {}) {
     return session;
   }
 
+  // -------------------------------------------------------------------------
+  // Product layer: multi-server registry, policies, catalog, OAuth, audit
+  // -------------------------------------------------------------------------
+  function audit(event) {
+    if (!config.auditEnabled) return;
+    const safe = {
+      ts: new Date(config.now()).toISOString(), event: event.event,
+      principal: event.principal || null, server: event.server || null,
+      tool: event.tool || null, outcome: event.outcome || null,
+      duration_ms: event.durationMs ?? null, response_bytes: event.responseBytes ?? null,
+      error_type: event.errorType || null,
+    };
+    try {
+      if (typeof config.auditLog === 'function') config.auditLog(safe);
+      else if (config.auditFile) fs.appendFileSync(config.auditFile, JSON.stringify(safe) + '\n', { mode: 0o600 });
+      else if (config.auditEnabled && config.auditStdout) console.log(JSON.stringify(safe));
+    } catch { /* auditing must never break or leak into the request path */ }
+  }
+  function globMatch(pattern, value) {
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`, 'i').test(value);
+  }
+  function allowedByList(list, value) { return !list || list.some(p => globMatch(p, value)); }
+  function deniedByList(list, value) { return (list || []).some(p => globMatch(p, value)); }
+  function effectivePolicy(principal, definition) {
+    const a = principal.policy || config.policy; const b = definition?.policy || normalizePolicy({});
+    return {
+      readOnly: a.readOnly || b.readOnly,
+      writePolicy: ['deny','confirm','allow'].find(v => a.writePolicy === v || b.writePolicy === v) || 'confirm',
+      allowServers: a.allowServers, denyServers: [...(a.denyServers||[]), ...(b.denyServers||[])],
+      allowTools: a.allowTools && b.allowTools ? a.allowTools.filter(x => b.allowTools.some(y => globMatch(y,x)||globMatch(x,y))) : (a.allowTools || b.allowTools),
+      denyTools: [...(a.denyTools||[]), ...(b.denyTools||[])],
+      allowDynamicServers: a.allowDynamicServers && (definition ? true : true),
+    };
+  }
+  function assertServerAllowed(principal, definition) {
+    const policy = effectivePolicy(principal, definition);
+    if (!allowedByList(policy.allowServers, definition.id) || deniedByList(policy.denyServers, definition.id)) {
+      throw new BridgeError('POLICY_DENIED', 'This MCP server is not allowed for this user.', 403);
+    }
+    return policy;
+  }
+  function toolKey(serverId, toolName) { return `${serverId}:${toolName}`; }
+  function assertToolAllowed(principal, definition, tool, args = {}) {
+    const policy = assertServerAllowed(principal, definition);
+    const key = toolKey(definition.id, tool.name);
+    if ((!allowedByList(policy.allowTools, key) && !allowedByList(policy.allowTools, tool.name)) || deniedByList(policy.denyTools, key) || deniedByList(policy.denyTools, tool.name)) {
+      throw new BridgeError('POLICY_DENIED', 'This MCP tool is not allowed for this user.', 403);
+    }
+    const readOnly = tool.annotations?.readOnlyHint === true;
+    if (!readOnly) {
+      if (policy.readOnly || policy.writePolicy === 'deny') throw new BridgeError('POLICY_DENIED', 'Write-capable or unclassified MCP tools are blocked by policy.', 403);
+      if (policy.writePolicy === 'confirm' && args.confirm_write !== true) {
+        throw new BridgeError('CONFIRMATION_REQUIRED', 'This tool may change data. Retry with confirm_write=true after user confirmation.', 409);
+      }
+    }
+    return policy;
+  }
+  function registryFor(principal) {
+    let registry = registries.get(principal.id);
+    if (!registry) { registry = new Map(); registries.set(principal.id, registry); }
+    for (const definition of config.servers) {
+      if (!registry.has(definition.id)) registry.set(definition.id, newServerState(definition, false));
+    }
+    return registry;
+  }
+  function newServerState(definition, dynamic) {
+    return {
+      definition, dynamic, connected: false, connecting: null, active: 0,
+      upstream: { endpoint: definition.endpoint, headers: sanitizeForwardedHeaders(definition.headers), sessionId: null, protocolVersion: null, timeoutMs: definition.timeoutMs },
+      serverInfo: null, capabilities: null, catalog: null, catalogExpiresAt: 0,
+      lastUsedAt: null, lastErrorType: null,
+      oauth: definition.oauth ? { ...definition.oauth, accessToken: null, expiresAt: 0, refreshToken: definition.oauth.refreshToken || null } : null,
+    };
+  }
+  function publicServer(principal, state) {
+    let origin = null; try { origin = new URL(state.definition.endpoint).origin; } catch {}
+    let allowed = true; try { assertServerAllowed(principal, state.definition); } catch { allowed = false; }
+    return { id: state.definition.id, name: state.definition.name, description: state.definition.description,
+      endpoint_origin: origin, dynamic: state.dynamic, allowed, connected: state.connected,
+      server_info: state.serverInfo, catalog_cached: Boolean(state.catalog && state.catalogExpiresAt > config.now()),
+      tool_count: state.catalog?.tools.length ?? null, resource_count: state.catalog?.resources.length ?? null,
+      prompt_count: state.catalog?.prompts.length ?? null, last_used_at: state.lastUsedAt, last_error_type: state.lastErrorType,
+      oauth_configured: Boolean(state.oauth) };
+  }
+  async function secureJsonRequest(url, { method='GET', headers={}, body='', contentType, signal, timeoutMs } = {}) {
+    const fake = { endpoint: url, headers: {}, sessionId: null, protocolVersion: null, timeoutMs };
+    const response = await remoteRequest(fake, {}, signal, { method, rawBody: body, headers, contentType, accept: 'application/json', expectJsonRpc: false, timeoutMs });
+    return response.data;
+  }
+  async function discoverOAuth(state, signal) {
+    const oauth = state.oauth; if (!oauth) return null;
+    if (oauth.authorizationEndpoint && oauth.tokenEndpoint) return oauth;
+    let metadata = null;
+    if (oauth.issuer) {
+      const issuer = oauth.issuer.replace(/\/$/, '');
+      metadata = await secureJsonRequest(`${issuer}/.well-known/oauth-authorization-server`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null)
+        || await secureJsonRequest(`${issuer}/.well-known/openid-configuration`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
+    }
+    if (!metadata) {
+      const origin = new URL(state.definition.endpoint).origin;
+      const resourceMeta = await secureJsonRequest(`${origin}/.well-known/oauth-protected-resource`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
+      const authServer = resourceMeta?.authorization_servers?.[0];
+      if (authServer) {
+        const issuer = String(authServer).replace(/\/$/, '');
+        metadata = await secureJsonRequest(`${issuer}/.well-known/oauth-authorization-server`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
+        if (resourceMeta.resource && !oauth.resource) oauth.resource = resourceMeta.resource;
+      }
+    }
+    if (metadata) {
+      oauth.authorizationEndpoint = oauth.authorizationEndpoint || metadata.authorization_endpoint;
+      oauth.tokenEndpoint = oauth.tokenEndpoint || metadata.token_endpoint;
+    }
+    return oauth;
+  }
+  async function oauthTokenRequest(state, params, signal) {
+    await discoverOAuth(state, signal);
+    const oauth = state.oauth;
+    if (!oauth?.tokenEndpoint || !oauth.clientId) throw new BridgeError('AUTH_REQUIRED', 'OAuth is not fully configured for this MCP server.', 502);
+    const form = new URLSearchParams(params);
+    form.set('client_id', oauth.clientId);
+    if (oauth.resource) form.set('resource', oauth.resource);
+    const headers = {};
+    if (oauth.clientSecret) headers.authorization = 'Basic ' + Buffer.from(`${encodeURIComponent(oauth.clientId)}:${encodeURIComponent(oauth.clientSecret)}`).toString('base64');
+    const data = await secureJsonRequest(oauth.tokenEndpoint, { method: 'POST', body: form.toString(), contentType: 'application/x-www-form-urlencoded', headers, signal, timeoutMs: state.definition.timeoutMs });
+    if (!data || typeof data.access_token !== 'string' || !data.access_token || data.access_token.length > 8192) {
+      throw new BridgeError('AUTH_REQUIRED', 'OAuth token endpoint returned an invalid response.', 502);
+    }
+    oauth.accessToken = data.access_token;
+    oauth.expiresAt = config.now() + Math.max(30, Math.min(Number(data.expires_in) || 3600, 86400)) * 1000 - 30000;
+    if (typeof data.refresh_token === 'string' && data.refresh_token) oauth.refreshToken = data.refresh_token;
+    return oauth.accessToken;
+  }
+  async function ensureOAuthToken(state, signal) {
+    if (!state.oauth) return null;
+    if (state.oauth.accessToken && state.oauth.expiresAt > config.now()) return state.oauth.accessToken;
+    if (state.oauth.refreshToken) {
+      try { return await oauthTokenRequest(state, { grant_type: 'refresh_token', refresh_token: state.oauth.refreshToken }, signal); }
+      catch (e) { if (state.oauth.grantType !== 'client_credentials') throw e; }
+    }
+    if (state.oauth.grantType === 'client_credentials' || (state.oauth.clientSecret && !state.oauth.authorizationEndpoint)) {
+      return oauthTokenRequest(state, { grant_type: 'client_credentials', ...(state.oauth.scopes.length ? { scope: state.oauth.scopes.join(' ') } : {}) }, signal);
+    }
+    throw new BridgeError('AUTH_REQUIRED', 'OAuth authorization is required for this MCP server.', 401);
+  }
+  async function upstreamRequest(principal, state, method, params, signal) {
+    assertServerAllowed(principal, state.definition);
+    const maxConcurrent = state.definition.maxConcurrent || 5;
+    if (state.active >= maxConcurrent) throw new BridgeError('RATE_LIMITED', 'Too many concurrent requests for this MCP server.', 429);
+    state.active += 1;
+    const started = Date.now();
+    try {
+      const token = await ensureOAuthToken(state, signal);
+      if (token) state.upstream.headers = { ...state.upstream.headers, authorization: `Bearer ${token}` };
+      const response = await remoteRequest(state.upstream, { jsonrpc: '2.0', id: crypto.randomUUID(), method, params }, signal);
+      state.upstream.sessionId = response.sessionId;
+      state.lastUsedAt = new Date(config.now()).toISOString(); state.lastErrorType = null;
+      const result = unwrapRemote(response.data);
+      audit({ event: 'upstream_request', principal: principal.id, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'ok', durationMs: Date.now()-started, responseBytes: Buffer.byteLength(JSON.stringify(result ?? null)) });
+      return result;
+    } catch (error) {
+      state.lastErrorType = error?.type || 'INTERNAL_ERROR';
+      audit({ event: 'upstream_request', principal: principal.id, server: state.definition.id, tool: method === 'tools/call' ? params?.name : null, outcome: 'error', durationMs: Date.now()-started, errorType: state.lastErrorType });
+      throw error;
+    } finally { state.active = Math.max(0, state.active - 1); }
+  }
+  async function ensureConnected(principal, state, signal) {
+    assertServerAllowed(principal, state.definition);
+    if (state.connected) return state;
+    if (state.connecting) return state.connecting;
+    state.connecting = (async () => {
+      const token = await ensureOAuthToken(state, signal);
+      if (token) state.upstream.headers = { ...state.upstream.headers, authorization: `Bearer ${token}` };
+      const initialized = await remoteRequest(state.upstream, { jsonrpc:'2.0', id:crypto.randomUUID(), method:'initialize', params:{ protocolVersion: config.protocolVersion, capabilities:{}, clientInfo:{name:'mcp-bridge',version:VERSION} } }, signal);
+      const result = unwrapRemote(initialized.data);
+      state.upstream.sessionId = initialized.sessionId;
+      state.upstream.protocolVersion = typeof result?.protocolVersion === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(result.protocolVersion) ? result.protocolVersion : config.protocolVersion;
+      state.serverInfo = capStoredJson(result?.serverInfo); state.capabilities = capStoredJson(result?.capabilities) || {};
+      await remoteRequest(state.upstream, { jsonrpc:'2.0', method:'notifications/initialized', params:{} }, signal).catch(e => { if (e?.type==='CLIENT_ABORTED') throw e; });
+      state.connected = true; state.lastUsedAt = new Date(config.now()).toISOString(); state.lastErrorType = null;
+      return state;
+    })().catch(error => { state.connected=false; state.lastErrorType=error?.type||'CONNECT_FAILED'; throw error; })
+      .finally(() => { state.connecting = null; });
+    return state.connecting;
+  }
+  async function fetchCatalogPage(principal, state, method, key, signal) {
+    const items = []; let cursor;
+    for (let page=0; page<20 && items.length<config.maxCatalogItems; page++) {
+      const result = await upstreamRequest(principal, state, method, cursor ? {cursor} : {}, signal);
+      const batch = Array.isArray(result?.[key]) ? result[key] : [];
+      for (const item of batch) { if (items.length>=config.maxCatalogItems) break; items.push(capStoredJson(item, 64*1024) || {}); }
+      cursor = typeof result?.nextCursor === 'string' && result.nextCursor.length<=4096 ? result.nextCursor : null;
+      if (!cursor) break;
+    }
+    return items;
+  }
+  async function ensureCatalog(principal, state, signal, force=false) {
+    await ensureConnected(principal, state, signal);
+    if (!force && state.catalog && state.catalogExpiresAt > config.now()) return state.catalog;
+    const caps = state.capabilities || {};
+    const [tools, resources, prompts] = await Promise.all([
+      fetchCatalogPage(principal, state, 'tools/list', 'tools', signal).catch(e => { if (caps.tools) throw e; return []; }),
+      caps.resources ? fetchCatalogPage(principal, state, 'resources/list', 'resources', signal) : Promise.resolve([]),
+      caps.prompts ? fetchCatalogPage(principal, state, 'prompts/list', 'prompts', signal) : Promise.resolve([]),
+    ]);
+    state.catalog = { tools, resources, prompts };
+    state.catalogExpiresAt = config.now() + config.catalogTtlMs;
+    return state.catalog;
+  }
+  function getState(principal, serverId) {
+    if (typeof serverId !== 'string' || !serverId) throw new BridgeError('INVALID_ARGUMENTS', 'server_id is required.');
+    const state = registryFor(principal).get(serverId);
+    if (!state) throw new BridgeError('UNKNOWN_SERVER', 'Unknown MCP server.', 404);
+    assertServerAllowed(principal, state.definition);
+    return state;
+  }
+  function searchScore(query, fields) {
+    const terms = query.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    if (!terms.length) return 1;
+    let score = 0;
+    const [name, description, server] = fields.map(x => String(x||'').toLowerCase());
+    for (const term of terms) {
+      if (name === term) score += 100; else if (name.startsWith(term)) score += 60; else if (name.includes(term)) score += 40;
+      if (server.includes(term)) score += 15;
+      if (description.includes(term)) score += 10;
+    }
+    return score;
+  }
+  function compactTool(state, tool, score) {
+    return { server_id: state.definition.id, server_name: state.definition.name, name: tool.name,
+      description: String(tool.description||'').slice(0,1000), read_only: tool.annotations?.readOnlyHint === true,
+      destructive: tool.annotations?.destructiveHint === true, score };
+  }
+  const META_TOOLS = [
+    {name:'list_servers',description:'List configured MCP servers and connection/catalog status without exposing secrets.',inputSchema:{type:'object',properties:{refresh:{type:'boolean'}},additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'search_tools',description:'Search tools across allowed MCP servers by name, description and server. Returns compact matches only.',inputSchema:{type:'object',properties:{query:{type:'string'},server_id:{type:'string'},limit:{type:'integer',minimum:1,maximum:100}},additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'describe_tool',description:'Get the full input schema and annotations for one upstream tool.',inputSchema:{type:'object',properties:{server_id:{type:'string'},tool_name:{type:'string'}},required:['server_id','tool_name'],additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'call_tool',description:'Call one upstream tool. Write-capable/unclassified tools may require confirm_write=true by policy.',inputSchema:{type:'object',properties:{server_id:{type:'string'},tool_name:{type:'string'},arguments:{type:'object'},confirm_write:{type:'boolean'}},required:['server_id','tool_name'],additionalProperties:false},annotations:{readOnlyHint:false}},
+    {name:'list_resources',description:'List resources across allowed MCP servers, optionally filtered by query/server.',inputSchema:{type:'object',properties:{query:{type:'string'},server_id:{type:'string'},limit:{type:'integer',minimum:1,maximum:100}},additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'read_resource',description:'Read one resource from an allowed MCP server by URI.',inputSchema:{type:'object',properties:{server_id:{type:'string'},uri:{type:'string'}},required:['server_id','uri'],additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'list_prompts',description:'List prompts across allowed MCP servers, optionally filtered by query/server.',inputSchema:{type:'object',properties:{query:{type:'string'},server_id:{type:'string'},limit:{type:'integer',minimum:1,maximum:100}},additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'get_prompt',description:'Get one prompt from an allowed MCP server.',inputSchema:{type:'object',properties:{server_id:{type:'string'},name:{type:'string'},arguments:{type:'object'}},required:['server_id','name'],additionalProperties:false},annotations:{readOnlyHint:true}},
+    {name:'manage_server',description:'Connect, disconnect, reconnect or refresh catalog for one configured/dynamic MCP server.',inputSchema:{type:'object',properties:{server_id:{type:'string'},action:{type:'string',enum:['connect','disconnect','reconnect','refresh']}},required:['server_id','action'],additionalProperties:false},annotations:{readOnlyHint:false}},
+    {name:'add_dynamic_server',description:'Add a remote HTTPS MCP server for this user only, if dynamic servers are allowed by policy. Prefer configured servers for secrets.',inputSchema:{type:'object',properties:{id:{type:'string'},endpoint:{type:'string'},name:{type:'string'},description:{type:'string'}},required:['id','endpoint'],additionalProperties:false},annotations:{readOnlyHint:false}},
+  ];
+  function toolResult(value) {
+    return { content: [{ type:'text', text: JSON.stringify(value) }], structuredContent: value, isError:false };
+  }
+  async function executeMetaTool(principal, name, args, signal) {
+    if (!args || typeof args!=='object' || Array.isArray(args)) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object.');
+    const limit = Math.min(Math.max(Number.parseInt(args.limit,10)||config.maxSearchResults,1), config.maxSearchResults, 100);
+    if (name === 'list_servers') {
+      const states=[...registryFor(principal).values()];
+      if (args.refresh) await Promise.allSettled(states.map(s=>ensureCatalog(principal,s,signal,true)));
+      return toolResult({ servers: states.map(s=>publicServer(principal,s)) });
+    }
+    if (name === 'add_dynamic_server') {
+      if (!effectivePolicy(principal).allowDynamicServers) throw new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403);
+      const definition = normalizeServers([{id:args.id,endpoint:args.endpoint,name:args.name,description:args.description}],{})[0];
+      const registry=registryFor(principal);
+      if (registry.has(definition.id)) throw new BridgeError('INVALID_ARGUMENTS','server_id already exists.');
+      if (registry.size>=200) throw new BridgeError('SESSION_LIMIT','Too many MCP servers for this user.',429);
+      const state=newServerState(definition,true); registry.set(definition.id,state);
+      await ensureCatalog(principal,state,signal,true);
+      return toolResult({ server: publicServer(principal,state) });
+    }
+    if (name === 'manage_server') {
+      const state=getState(principal,args.server_id);
+      if (args.action==='disconnect') { state.connected=false; state.upstream.sessionId=null; state.catalog=null; state.catalogExpiresAt=0; }
+      else if (args.action==='connect') await ensureConnected(principal,state,signal);
+      else if (args.action==='reconnect') { state.connected=false; state.upstream.sessionId=null; state.catalog=null; await ensureCatalog(principal,state,signal,true); }
+      else if (args.action==='refresh') await ensureCatalog(principal,state,signal,true);
+      else throw new BridgeError('INVALID_ARGUMENTS','Unknown manage_server action.');
+      return toolResult({ server: publicServer(principal,state) });
+    }
+    if (['search_tools','list_resources','list_prompts'].includes(name)) {
+      const states=args.server_id?[getState(principal,args.server_id)]:[...registryFor(principal).values()].filter(s=>{try{assertServerAllowed(principal,s.definition);return true;}catch{return false;}});
+      const settled=await Promise.allSettled(states.map(async state=>({state,catalog:await ensureCatalog(principal,state,signal)})));
+      const query=String(args.query||'').slice(0,500); const results=[]; const errors=[];
+      for(const item of settled){
+        if(item.status==='rejected'){errors.push({error_type:item.reason?.type||'CONNECT_FAILED'});continue;}
+        const {state,catalog}=item.value;
+        if(name==='search_tools') for(const tool of catalog.tools){const score=searchScore(query,[tool.name,tool.description,state.definition.id+' '+state.definition.name]); if(score>0) results.push(compactTool(state,tool,score));}
+        if(name==='list_resources') for(const r of catalog.resources){const score=searchScore(query,[r.name,r.description,state.definition.id]); if(score>0) results.push({server_id:state.definition.id,...r,score});}
+        if(name==='list_prompts') for(const pr of catalog.prompts){const score=searchScore(query,[pr.name,pr.description,state.definition.id]); if(score>0) results.push({server_id:state.definition.id,...pr,score});}
+      }
+      results.sort((a,b)=>b.score-a.score || String(a.name).localeCompare(String(b.name)));
+      return toolResult({ results:results.slice(0,limit), total_matches:results.length, unavailable_servers:errors.length });
+    }
+    if (name === 'describe_tool' || name === 'call_tool') {
+      const state=getState(principal,args.server_id); const catalog=await ensureCatalog(principal,state,signal);
+      const tool=catalog.tools.find(t=>t.name===args.tool_name);
+      if(!tool) throw new BridgeError('UNKNOWN_TOOL','Unknown MCP tool.',404);
+      if(name==='describe_tool') return toolResult({server_id:state.definition.id,tool});
+      assertToolAllowed(principal,state.definition,tool,args);
+      const toolArgs=args.arguments===undefined?{}:args.arguments;
+      if(!toolArgs||typeof toolArgs!=='object'||Array.isArray(toolArgs)) throw new BridgeError('INVALID_ARGUMENTS','arguments must be an object.');
+      return upstreamRequest(principal,state,'tools/call',{name:tool.name,arguments:toolArgs},signal);
+    }
+    if (name === 'read_resource') {
+      const state=getState(principal,args.server_id);
+      if(typeof args.uri!=='string'||!args.uri||args.uri.length>4096) throw new BridgeError('INVALID_ARGUMENTS','uri is required.');
+      await ensureConnected(principal,state,signal);
+      return toolResult(await upstreamRequest(principal,state,'resources/read',{uri:args.uri},signal));
+    }
+    if (name === 'get_prompt') {
+      const state=getState(principal,args.server_id);
+      if(typeof args.name!=='string'||!args.name) throw new BridgeError('INVALID_ARGUMENTS','name is required.');
+      await ensureConnected(principal,state,signal);
+      return toolResult(await upstreamRequest(principal,state,'prompts/get',{name:args.name,arguments:args.arguments||{}},signal));
+    }
+    throw new BridgeError('UNKNOWN_TOOL','Unknown gateway tool.',404);
+  }
+  async function startOAuth(principal, serverId, signal) {
+    const state=getState(principal,serverId); await discoverOAuth(state,signal);
+    const oauth=state.oauth;
+    if(!oauth?.authorizationEndpoint||!oauth.clientId||!oauth.redirectUri) throw new BridgeError('AUTH_REQUIRED','OAuth authorization-code flow is not fully configured.',502);
+    const verifier=crypto.randomBytes(48).toString('base64url');
+    const challenge=crypto.createHash('sha256').update(verifier).digest('base64url');
+    const stateValue=crypto.randomBytes(32).toString('base64url');
+    oauthFlows.set(stateValue,{principalId:principal.id,serverId,verifier,expiresAt:config.now()+10*60*1000});
+    const url=new URL(oauth.authorizationEndpoint);
+    url.searchParams.set('response_type','code'); url.searchParams.set('client_id',oauth.clientId);
+    url.searchParams.set('redirect_uri',oauth.redirectUri); url.searchParams.set('state',stateValue);
+    url.searchParams.set('code_challenge',challenge); url.searchParams.set('code_challenge_method','S256');
+    if(oauth.scopes.length) url.searchParams.set('scope',oauth.scopes.join(' '));
+    if(oauth.resource) url.searchParams.set('resource',oauth.resource);
+    return { authorization_url:url.toString(), expires_in_seconds:600 };
+  }
+  async function completeOAuth(principal, body, signal) {
+    const flow=oauthFlows.get(body.state);
+    if(!flow||flow.principalId!==principal.id||flow.serverId!==body.server_id||flow.expiresAt<=config.now()) throw new BridgeError('AUTH_REQUIRED','OAuth state is invalid or expired.',401);
+    oauthFlows.delete(body.state);
+    if(typeof body.code!=='string'||!body.code||body.code.length>4096) throw new BridgeError('INVALID_ARGUMENTS','code is required.');
+    const state=getState(principal,body.server_id);
+    await oauthTokenRequest(state,{grant_type:'authorization_code',code:body.code,redirect_uri:state.oauth.redirectUri,code_verifier:flow.verifier},signal);
+    state.connected=false; state.upstream.sessionId=null; state.catalog=null;
+    return { authorized:true, server_id:body.server_id };
+  }
+
+  const STANDARD_METHODS = new Set(['initialize','ping','tools/list','tools/call','resources/list','resources/read','prompts/list','prompts/get','notifications/initialized','notifications/cancelled']);
+  async function handleStandardMcp(body, principal, req, signal) {
+    const method=body.method; const params=body.params||{};
+    if (method==='initialize') {
+      const requested=params.protocolVersion;
+      const protocolVersion=SUPPORTED_PROTOCOL_VERSIONS.includes(requested)?requested:config.protocolVersion;
+      const id=crypto.randomBytes(32).toString('base64url'); const now=config.now();
+      clientSessions.set(id,{id,ownerId:principal.id,protocolVersion,initialized:false,createdAt:now,expiresAt:now+config.sessionTtlMs,clientInfo:capStoredJson(params.clientInfo)});
+      return { result:{protocolVersion,capabilities:{tools:{listChanged:false},resources:{},prompts:{}},serverInfo:{name:'mcp-bridge',version:VERSION},instructions:'Use list_servers and search_tools first; describe_tool before call_tool. Write tools may require confirmation.'}, headers:{'mcp-session-id':id} };
+    }
+    const sessionId=req.headers['mcp-session-id'];
+    let session=null;
+    if (sessionId) {
+      session=clientSessions.get(sessionId);
+      if(!session||session.ownerId!==principal.id||session.expiresAt<=config.now()) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
+      const version=req.headers['mcp-protocol-version'];
+      if(version&&version!==session.protocolVersion) throw new BridgeError('INVALID_ARGUMENTS','MCP protocol version does not match the session.',400);
+      session.expiresAt=config.now()+config.sessionTtlMs;
+    }
+    if (method==='notifications/initialized') { if(session) session.initialized=true; return {notification:true}; }
+    if (method==='notifications/cancelled') return {notification:true};
+    if (method==='ping') return {result:{}};
+    if (method==='tools/list') return {result:{tools:META_TOOLS}};
+    if (method==='tools/call') {
+      if(typeof params.name!=='string') throw new BridgeError('INVALID_ARGUMENTS','tool name is required.');
+      try { return {result:await executeMetaTool(principal,params.name,params.arguments||{},signal)}; }
+      catch(error) {
+        if(error?.type==='CLIENT_ABORTED') throw error;
+        return {result:{content:[{type:'text',text:redactSecrets(error.message||'Tool call failed',[config.token,...config.users.map(u=>u.token)]).slice(0,500)}],structuredContent:{error_type:error.type||'INTERNAL_ERROR'},isError:true}};
+      }
+    }
+    if (method==='resources/list') {
+      const listed=await executeMetaTool(principal,'list_resources',{limit:100},signal);
+      return {result:{resources:listed.structuredContent.results.map(({score,server_id,...r})=>({...r,uri:r.uri,name:`${server_id}:${r.name||r.uri}`}))}};
+    }
+    if (method==='resources/read') throw new BridgeError('INVALID_ARGUMENTS','Use read_resource meta-tool with server_id and uri to avoid ambiguous resource URIs.');
+    if (method==='prompts/list') {
+      const listed=await executeMetaTool(principal,'list_prompts',{limit:100},signal);
+      return {result:{prompts:listed.structuredContent.results.map(({score,server_id,...r})=>({...r,name:`${server_id}:${r.name}`}))}};
+    }
+    if (method==='prompts/get') throw new BridgeError('INVALID_ARGUMENTS','Use get_prompt meta-tool with server_id and name to avoid ambiguous prompt names.');
+    throw new BridgeError('METHOD_NOT_FOUND','Unknown method.',404);
+  }
+
   async function handleMethod(method, params, principal, req, signal) {
+    if (method==='connect_mcp' && (config.users.length||config.servers.length) && !effectivePolicy(principal).allowDynamicServers) throw new BridgeError('POLICY_DENIED','Dynamic MCP servers are disabled by policy.',403);
+    if (method==='call_mcp_tool' && effectivePolicy(principal).readOnly) throw new BridgeError('POLICY_DENIED','Legacy tool calls are blocked in read-only mode because tool annotations are unavailable.',403);
     switch (method) {
       case 'connect_mcp':
         return connect(params, principal, signal);
@@ -984,7 +1491,7 @@ function createGateway(userConfig = {}) {
       jsonrpc: '2.0',
       id: id === undefined ? null : id,
       error: {
-        code: status === 404 ? -32601 : -32000,
+        code: type==='METHOD_NOT_FOUND' ? -32601 : type==='INVALID_JSON' ? -32700 : type==='INVALID_ARGUMENTS' ? -32602 : -32000,
         message,
         data: { type },
       },
@@ -1083,10 +1590,13 @@ function createGateway(userConfig = {}) {
         ok: true,
         service: 'mcp-bridge',
         version: VERSION,
-        auth_required: Boolean(config.token),
+        auth_required: Boolean(config.token || config.users.length),
       });
     }
-    if (req.method !== 'POST' || url.pathname !== '/mcp') {
+    if (req.method === 'GET' && url.pathname === '/mcp') {
+      return sendJson(res,405,{jsonrpc:'2.0',id:null,error:{code:-32000,message:'Server-initiated SSE streams are not offered; use POST /mcp.',data:{type:'METHOD_NOT_ALLOWED'}}},{allow:'POST, DELETE'});
+    }
+    if (!((req.method === 'POST' && ['/mcp','/oauth/start','/oauth/callback'].includes(url.pathname)) || (req.method === 'DELETE' && url.pathname === '/mcp'))) {
       return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Use POST /mcp or GET /health.', 404));
     }
 
@@ -1101,22 +1611,35 @@ function createGateway(userConfig = {}) {
       const principal = principalFor(req);
       checkRateLimit(`principal|${clientKey(req)}|${principal.id}`);
       releaseConcurrency = acquireConcurrency(req, principal);
-      const contentType = req.headers['content-type'] || '';
+      const contentType = req.headers['content-type'] || (req.method==='DELETE'?'application/json':'');
       if (!/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
         throw new BridgeError('INVALID_ARGUMENTS', 'Content-Type must be application/json.', 415);
       }
-      const body = await readBody(req, abortController.signal);
+      const body = req.method==='DELETE' ? {} : await readBody(req, abortController.signal);
       rpcId = body.id === undefined ? null : body.id;
       if (body.jsonrpc !== undefined && body.jsonrpc !== '2.0') {
         throw new BridgeError('INVALID_ARGUMENTS', 'jsonrpc must be "2.0" when provided.');
       }
-      if (typeof body.method !== 'string' || body.method.length > 128) {
+      if (req.method!=='DELETE' && url.pathname==='/mcp' && (typeof body.method !== 'string' || body.method.length > 128)) {
         throw new BridgeError('INVALID_ARGUMENTS', 'method is required.');
       }
-      const params = body.params === undefined ? {} : body.params;
+      const params = url.pathname.startsWith('/oauth/') ? body : (body.params === undefined ? {} : body.params);
       if (!params || typeof params !== 'object' || Array.isArray(params)) {
         throw new BridgeError('INVALID_ARGUMENTS', 'params must be an object when provided.');
       }
+      if (req.method === 'DELETE') {
+        const sessionId=req.headers['mcp-session-id']; const session=sessionId&&clientSessions.get(sessionId);
+        if(!session||session.ownerId!==principal.id) throw new BridgeError('UNKNOWN_SESSION','Unknown or expired MCP session.',404);
+        clientSessions.delete(sessionId); res.writeHead(204,{'cache-control':'no-store'}); return res.end();
+      }
+      if (url.pathname === '/oauth/start') return sendJson(res,200,await startOAuth(principal,params.server_id,abortController.signal));
+      if (url.pathname === '/oauth/callback') return sendJson(res,200,await completeOAuth(principal,params,abortController.signal));
+      if (STANDARD_METHODS.has(body.method)) {
+        const standard=await handleStandardMcp(body,principal,req,abortController.signal);
+        if(standard.notification){res.writeHead(202,{'cache-control':'no-store'});return res.end();}
+        return sendJson(res,200,{jsonrpc:'2.0',id:rpcId,result:standard.result},standard.headers||{});
+      }
+      if (body.id === undefined && String(body.method).startsWith('notifications/')) {res.writeHead(202,{'cache-control':'no-store'});return res.end();}
       const result = await handleMethod(body.method, params, principal, req, abortController.signal);
       return sendJson(res, 200, { jsonrpc: '2.0', id: rpcId, result });
     } catch (error) {
@@ -1164,4 +1687,8 @@ module.exports = {
   resolveEndpoint,
   sanitizeForwardedHeaders,
   validateEndpoint,
+  normalizeUsers,
+  normalizeServers,
+  normalizePolicy,
+  SUPPORTED_PROTOCOL_VERSIONS,
 };
