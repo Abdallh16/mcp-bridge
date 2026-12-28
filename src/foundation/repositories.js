@@ -92,7 +92,9 @@ function auditHash(event) {
   }));
 }
 class AuditService {
-  constructor(database, { signingKey = null } = {}) { this.database = database; this.signingKey = signingKey; }
+  constructor(database, { signingKey = null, signingKeyId = null } = {}) {
+    this.database = database; this.signingKey = signingKey; this.signingKeyId = signingKeyId;
+  }
   async append({ tenantId = null, actorType = 'system', actorId = null, eventType, resourceType = null,
     resourceId = null, outcome = 'ok', details = {}, createdAt = new Date() }, existingTx = null) {
     if (!eventType) throw new Error('eventType is required.');
@@ -119,30 +121,172 @@ class AuditService {
     };
     return existingTx ? run(existingTx) : this.database.transaction(run);
   }
-  async verify({ limit = 10000 } = {}) {
-    const bounded = Math.max(1, Math.min(Number(limit) || 10000, 100000));
-    const { rows } = await this.database.query('SELECT * FROM audit_events ORDER BY sequence ASC LIMIT $1', [bounded]);
+  // Verify the whole chain in pages (the pre-Stage-5 version silently
+  // stopped at 10,000 events, so a checkpoint could sign an unverified
+  // tail). Detects edited, deleted, reordered and inserted events via
+  // previous_hash linkage + per-event hash recomputation.
+  async verify({ throughSequence = null, pageSize = 5000 } = {}) {
+    const page = Math.max(1, Math.min(Number(pageSize) || 5000, 50000));
     let previous = ZERO_HASH;
-    for (const row of rows) {
-      if (row.previous_hash !== previous || auditHash(row) !== row.event_hash) {
-        return { ok: false, checked: rows.length, failedSequence: Number(row.sequence) };
+    let checked = 0;
+    let firstSequence = null;
+    let lastSequence = null;
+    let after = 0;
+    for (;;) {
+      const { rows } = await this.database.query(
+        `SELECT * FROM audit_events WHERE sequence > $1
+           AND ($2::bigint IS NULL OR sequence <= $2::bigint)
+         ORDER BY sequence ASC LIMIT $3`,
+        [after, throughSequence, page]);
+      if (!rows.length) break;
+      for (const row of rows) {
+        if (row.previous_hash !== previous || auditHash(row) !== row.event_hash) {
+          return { ok: false, checked, failedSequence: Number(row.sequence),
+            firstSequence, lastSequence, headHash: previous };
+        }
+        if (firstSequence === null) firstSequence = Number(row.sequence);
+        lastSequence = Number(row.sequence);
+        previous = row.event_hash;
+        checked += 1;
       }
-      previous = row.event_hash;
+      after = Number(rows[rows.length - 1].sequence);
+      if (rows.length < page) break;
     }
-    return { ok: true, checked: rows.length, headHash: previous };
+    return { ok: true, checked, firstSequence, lastSequence, headHash: previous };
   }
+  checkpointSignature({ throughSequence, eventHash, eventCount, firstSequence }) {
+    if (!this.signingKey) return null;
+    return crypto.createHmac('sha256', this.signingKey)
+      .update(canonicalJson({ through_sequence: Number(throughSequence),
+        event_hash: eventHash, event_count: Number(eventCount),
+        first_sequence: firstSequence === null ? null : Number(firstSequence) }))
+      .digest('hex');
+  }
+  // Verify first, then sign the exact verified prefix. Re-checkpointing
+  // the same head returns the existing checkpoint.
   async checkpoint() {
     const verification = await this.verify();
-    if (!verification.ok || verification.checked === 0) throw new Error('Audit chain is empty or invalid.');
-    const { rows } = await this.database.query('SELECT sequence, event_hash FROM audit_events ORDER BY sequence DESC LIMIT 1');
-    const signature = this.signingKey
-      ? crypto.createHmac('sha256', this.signingKey).update(`${rows[0].sequence}:${rows[0].event_hash}`).digest('hex')
-      : null;
+    if (!verification.ok || verification.checked === 0) {
+      throw new Error('Audit chain is empty or invalid.');
+    }
+    const signature = this.checkpointSignature({
+      throughSequence: verification.lastSequence, eventHash: verification.headHash,
+      eventCount: verification.checked, firstSequence: verification.firstSequence });
     const inserted = await this.database.query(
-      `INSERT INTO audit_checkpoints (id, through_sequence, event_hash, signature) VALUES ($1,$2,$3,$4)
+      `INSERT INTO audit_checkpoints
+         (id, through_sequence, event_hash, signature, first_sequence, event_count, key_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
        ON CONFLICT (through_sequence) DO NOTHING RETURNING *`,
-      [crypto.randomUUID(), rows[0].sequence, rows[0].event_hash, signature]);
-    return inserted.rows[0] || null;
+      [crypto.randomUUID(), verification.lastSequence, verification.headHash, signature,
+        verification.firstSequence, verification.checked, this.signingKeyId || null]);
+    if (inserted.rows[0]) return publicCheckpoint(inserted.rows[0]);
+    const { rows } = await this.database.query(
+      'SELECT * FROM audit_checkpoints WHERE through_sequence = $1',
+      [verification.lastSequence]);
+    return publicCheckpoint(rows[0]);
+  }
+  async listCheckpoints({ limit = 50 } = {}) {
+    const bounded = Math.max(1, Math.min(Number(limit) || 50, 500));
+    const { rows } = await this.database.query(
+      'SELECT * FROM audit_checkpoints ORDER BY through_sequence DESC LIMIT $1', [bounded]);
+    return rows.map(publicCheckpoint);
+  }
+  // Export events (optionally one tenant's) plus the latest checkpoint.
+  // A full export is chain-verifiable offline; a tenant export proves
+  // each event's hash but linkage gaps are expected where other tenants'
+  // events sit between them, and it is marked as such.
+  async exportAudit({ tenantId = null, fromSequence = 0, limit = 10000 } = {}) {
+    const bounded = Math.max(1, Math.min(Number(limit) || 10000, 100000));
+    const { rows } = await this.database.query(
+      `SELECT * FROM audit_events WHERE sequence > $1::bigint
+         AND ($2::uuid IS NULL OR tenant_id = $2::uuid)
+       ORDER BY sequence ASC LIMIT $3::int`,
+      [Number(fromSequence) || 0, tenantId, bounded]);
+    const checkpoints = await this.listCheckpoints({ limit: 1 });
+    return {
+      format: 'mcp-bridge-audit-export-v1',
+      exported_at: new Date().toISOString(),
+      tenant_id: tenantId,
+      chain_complete: !tenantId && (Number(fromSequence) || 0) === 0,
+      events: rows.map(publicAuditEvent),
+      checkpoint: checkpoints[0] || null,
+    };
   }
 }
-module.exports = { FoundationRepository, AuditService, requireTenantContext, ZERO_HASH };
+function publicCheckpoint(row) {
+  return row && { id: row.id, through_sequence: Number(row.through_sequence),
+    event_hash: row.event_hash, signature: row.signature,
+    first_sequence: row.first_sequence === null || row.first_sequence === undefined
+      ? null : Number(row.first_sequence),
+    event_count: row.event_count === null || row.event_count === undefined
+      ? null : Number(row.event_count),
+    key_id: row.key_id || null,
+    created_at: row.created_at ? new Date(row.created_at).toISOString() : null };
+}
+function publicAuditEvent(row) {
+  return { sequence: Number(row.sequence), id: row.id, tenant_id: row.tenant_id,
+    actor_type: row.actor_type, actor_id: row.actor_id, event_type: row.event_type,
+    resource_type: row.resource_type, resource_id: row.resource_id,
+    outcome: row.outcome, details: row.details,
+    previous_hash: row.previous_hash, event_hash: row.event_hash,
+    created_at: new Date(row.created_at).toISOString() };
+}
+// Offline verification of an export file: recomputes every event hash,
+// checks linkage/order when the export claims a complete chain, and
+// checks the checkpoint head/count/signature when present. Any tamper
+// (edit, delete, reorder, insert, forged checkpoint) fails closed.
+function verifyAuditExport(exported, { signingKey = null } = {}) {
+  const fail = (reason, sequence = null) => ({ ok: false, reason, failed_sequence: sequence });
+  if (!exported || exported.format !== 'mcp-bridge-audit-export-v1' ||
+      !Array.isArray(exported.events)) return fail('invalid_format');
+  let previous = ZERO_HASH;
+  let lastSequence = 0;
+  for (const event of exported.events) {
+    if (!Number.isInteger(event.sequence) || event.sequence <= lastSequence) {
+      return fail('sequence_order', event.sequence ?? null);
+    }
+    if (exported.tenant_id && event.tenant_id !== exported.tenant_id) {
+      return fail('tenant_mismatch', event.sequence);
+    }
+    if (auditHash(event) !== event.event_hash) return fail('event_hash', event.sequence);
+    if (exported.chain_complete && event.previous_hash !== previous) {
+      return fail('chain_linkage', event.sequence);
+    }
+    previous = event.event_hash;
+    lastSequence = event.sequence;
+  }
+  const checkpoint = exported.checkpoint;
+  if (checkpoint) {
+    const covered = exported.events.filter(
+      (event) => event.sequence <= checkpoint.through_sequence);
+    const head = covered[covered.length - 1];
+    if (exported.chain_complete) {
+      if (!head || head.sequence !== checkpoint.through_sequence ||
+          head.event_hash !== checkpoint.event_hash) return fail('checkpoint_head');
+      if (checkpoint.event_count !== null && checkpoint.event_count !== undefined &&
+          Number(checkpoint.event_count) !== covered.length) return fail('checkpoint_count');
+    }
+    if (signingKey) {
+      if (!checkpoint.signature) return fail('checkpoint_unsigned');
+      const expected = crypto.createHmac('sha256', signingKey)
+        .update(canonicalJson({ through_sequence: Number(checkpoint.through_sequence),
+          event_hash: checkpoint.event_hash,
+          event_count: checkpoint.event_count === null || checkpoint.event_count === undefined
+            ? null : Number(checkpoint.event_count),
+          first_sequence: checkpoint.first_sequence === null ||
+            checkpoint.first_sequence === undefined ? null : Number(checkpoint.first_sequence) }))
+        .digest('hex');
+      const a = Buffer.from(expected, 'hex');
+      const b = Buffer.from(String(checkpoint.signature), 'hex');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return fail('checkpoint_signature');
+      }
+    }
+  }
+  return { ok: true, checked: exported.events.length,
+    chain_complete: Boolean(exported.chain_complete),
+    head_hash: exported.events.length ? previous : ZERO_HASH,
+    checkpoint_verified: Boolean(checkpoint && signingKey) };
+}
+module.exports = { FoundationRepository, AuditService, requireTenantContext, ZERO_HASH,
+  verifyAuditExport, publicCheckpoint, publicAuditEvent };

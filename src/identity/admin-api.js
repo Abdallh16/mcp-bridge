@@ -171,6 +171,60 @@ async function handleAdminApi(identity, approvals, principal, method, pathname, 
       return { status: 200, body: await oauth.vault.revokeCredential(actor, id) };
     }
   }
+  if (resource === 'quotas') {
+    if (!oauth?.tenancy) throw new IdentityError('NOT_FOUND', 'Quota API is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      oauth.tenancy.assertAdmin(actor);
+      return { status: 200, body: await oauth.tenancy.usage(actor) };
+    }
+    if ((method === 'PUT' || method === 'POST') && !id) {
+      return { status: 200, body: await oauth.tenancy.setTenantQuotas(actor, body.profile && typeof body.profile === 'object' ? body.profile : body) };
+    }
+  }
+  if (resource === 'egress-profile') {
+    if (!oauth?.tenancy) throw new IdentityError('NOT_FOUND', 'Egress profile API is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      oauth.tenancy.assertAdmin(actor);
+      const profile = await oauth.tenancy.profileFor(actor.tenantId);
+      return { status: 200, body: { tenant_id: actor.tenantId, egress: profile.egress, source: profile.source } };
+    }
+    if ((method === 'PUT' || method === 'POST') && !id) {
+      return { status: 200, body: await oauth.tenancy.setTenantEgress(actor, body.profile && typeof body.profile === 'object' ? body.profile : body) };
+    }
+  }
+  if (resource === 'audit') {
+    if (!oauth?.audit || !oauth?.tenancy) throw new IdentityError('NOT_FOUND', 'Audit API is available in product mode only.', 404);
+    oauth.tenancy.assertAdmin(actor);
+    if (method === 'GET' && id === 'verify') {
+      return { status: 200, body: await oauth.audit.verify() };
+    }
+    if (method === 'GET' && id === 'checkpoints') {
+      return { status: 200, body: { checkpoints: await oauth.audit.listCheckpoints({ limit: query.get('limit') || undefined }) } };
+    }
+    if (method === 'POST' && id === 'checkpoints') {
+      return { status: 201, body: { checkpoint: await oauth.audit.checkpoint() } };
+    }
+    if (method === 'GET' && id === 'export') {
+      // Tenant-scoped export only; full-chain export is operator CLI.
+      return { status: 200, body: await oauth.audit.exportAudit({
+        tenantId: actor.tenantId, limit: query.get('limit') || undefined }) };
+    }
+  }
+  if (resource === 'jobs') {
+    if (!oauth?.tenancy) throw new IdentityError('NOT_FOUND', 'Jobs API is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      return { status: 200, body: { jobs: await oauth.tenancy.listJobs(actor,
+        { status: query.get('status') || undefined, limit: query.get('limit') || undefined }) } };
+    }
+    if (method === 'POST' && !id) {
+      oauth.tenancy.assertAdmin(actor);
+      const kind = body.kind;
+      if (!['audit.checkpoint', 'quota.cleanup'].includes(kind)) {
+        throw new IdentityError('INVALID_ARGUMENTS', 'kind must be audit.checkpoint or quota.cleanup.', 400);
+      }
+      return { status: 201, body: { job: await oauth.tenancy.enqueueJob(actor.tenantId, kind, {}) } };
+    }
+  }
   throw new IdentityError('NOT_FOUND', 'Unknown admin API route.', 404);
 }
 module.exports = { handleAdminApi };

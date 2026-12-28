@@ -38,7 +38,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 
 test('stage 3 gateway: classification, approval workflow, second approver, web channel, execution_unknown', async () => {
   const database = new PGliteDatabase(await PGlite.create());
-  assert.deepEqual((await migrate(database)).newlyApplied, [1, 2, 3, 4]);
+  assert.deepEqual((await migrate(database)).newlyApplied, [1, 2, 3, 4, 5]);
   assert.deepEqual((await migrate(database)).newlyApplied, []);
   const audit = new AuditService(database, { signingKey: crypto.randomBytes(32) });
   const identity = new IdentityService(database, audit);

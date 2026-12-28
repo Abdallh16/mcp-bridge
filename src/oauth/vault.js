@@ -311,10 +311,11 @@ class UpstreamCredentialVault {
         { allowPrivate: this.allowPrivate });
     }
     if (!this.transport?.fetchJson) fail('AUTH_REQUIRED', 'Upstream OAuth transport is unavailable.', 502);
+    const egress = this.egressProfileFor(meta);
     const metadata = await this.transport.fetchJson(
-      `${meta.issuer}/.well-known/oauth-authorization-server`, { signal }).catch(() => null)
+      `${meta.issuer}/.well-known/oauth-authorization-server`, { signal, egress }).catch(() => null)
       || await this.transport.fetchJson(
-        `${meta.issuer}/.well-known/openid-configuration`, { signal }).catch(() => null);
+        `${meta.issuer}/.well-known/openid-configuration`, { signal, egress }).catch(() => null);
     return validateUpstreamMetadata(metadata, meta, { allowPrivate: this.allowPrivate });
   }
   async clientConfiguration(row, secret, signal) {
@@ -343,7 +344,11 @@ class UpstreamCredentialVault {
       authMethod === 'client_secret_post' ? client.ClientSecretPost(secret.client_secret)
         : authMethod === 'none' ? client.None()
         : client.ClientSecretBasic(secret.client_secret));
-    if (this.transport?.pinnedFetch) config[client.customFetch] = this.transport.pinnedFetch;
+    if (this.transport?.pinnedFetch) {
+      const egress = this.egressProfileFor(meta);
+      config[client.customFetch] = (url, options = {}) =>
+        this.transport.pinnedFetch(url, { ...options, egress });
+    }
     if (this.allowPrivate) client.allowInsecureRequests(config);
     return config;
   }
@@ -356,6 +361,21 @@ class UpstreamCredentialVault {
     const uri = meta.redirect_uri || expected;
     if (!uri) fail('AUTH_REQUIRED', 'MCP_BRIDGE_PUBLIC_URL is required for upstream OAuth flows.', 502);
     return uri;
+  }
+  // Stage 5: upstream OAuth traffic is confined to the issuer origin
+  // plus admin-approved exact endpoint origins (allowlisted egress),
+  // on top of issuer/origin metadata pinning. Private/dev mode keeps
+  // the gateway's explicit allowPrivate behavior.
+  egressProfileFor(meta = {}) {
+    if (this.allowPrivate) return undefined;
+    const origins = new Set(meta.approved_endpoint_origins || []);
+    for (const value of [meta.issuer, meta.token_endpoint,
+      meta.authorization_endpoint, meta.revocation_endpoint, meta.jwks_uri]) {
+      if (value) { try { origins.add(new URL(value).origin); } catch { /* validated elsewhere */ } }
+    }
+    if (!origins.size) return undefined;
+    return { profile: 'allowlisted', allowedPorts: [443],
+      allowedOrigins: [...origins], dynamicAllowedOrigins: [] };
   }
   // Start a persistent authorization-code flow. browserBinding (a random
   // cookie value) binds the browser callback to the browser that started
@@ -457,7 +477,7 @@ class UpstreamCredentialVault {
     }
     await this.storeTokens(row, secret, tokens, { userId: flow.user_id });
     return { authorized: true, server_id: row.server_id, credential_id: row.id,
-      owner_type: row.owner_type };
+      owner_type: row.owner_type, tenant_id: flow.tenant_id, user_id: flow.user_id };
   }
   async storeTokens(row, previousSecret, tokens, { userId = null } = {}) {
     const secret = { ...previousSecret,

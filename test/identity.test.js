@@ -25,7 +25,7 @@ class PGliteDatabase {
 async function setup() {
   const database = new PGliteDatabase(await PGlite.create());
   const applied = await migrate(database);
-  assert.deepEqual(applied.newlyApplied, [1, 2, 3, 4]);
+  assert.deepEqual(applied.newlyApplied, [1, 2, 3, 4, 5]);
   assert.deepEqual((await migrate(database)).newlyApplied, []);
   const audit = new AuditService(database, { signingKey: crypto.randomBytes(32) });
   return { database, audit, identity: new IdentityService(database, audit),

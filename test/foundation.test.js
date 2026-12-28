@@ -47,7 +47,7 @@ test('foundation migrations, encrypted secrets, audit chain, restart and rotatio
   let database = await openDb(dir);
   try {
     const first = await migrate(database);
-    assert.deepEqual(first.newlyApplied, [1, 2, 3, 4]);
+    assert.deepEqual(first.newlyApplied, [1, 2, 3, 4, 5]);
     const second = await migrate(database);
     assert.deepEqual(second.newlyApplied, []);
     assert.equal(second.version, LATEST_SCHEMA_VERSION);
@@ -74,7 +74,7 @@ test('foundation migrations, encrypted secrets, audit chain, restart and rotatio
     await audit.append({ tenantId: orgA.id, actorType: 'user', actorId: 'alice', eventType: 'secret.created',
       resourceType: 'secret', resourceId: stored.id, details: { authorization: `Bearer ${canary}`, ok: true } });
     await audit.append({ tenantId: orgB.id, actorType: 'user', actorId: 'bob', eventType: 'server.tested', outcome: 'denied' });
-    assert.deepEqual(await audit.verify(), { ok: true, checked: 2, headHash: (await audit.verify()).headHash });
+    assert.deepEqual(await audit.verify(), { ok: true, checked: 2, firstSequence: 1, lastSequence: 2, headHash: (await audit.verify()).headHash });
     const checkpoint = await audit.checkpoint();
     assert.equal(Number(checkpoint.through_sequence), 2);
     assert.match(checkpoint.signature, /^[0-9a-f]{64}$/);

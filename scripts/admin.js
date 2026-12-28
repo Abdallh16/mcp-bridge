@@ -15,6 +15,11 @@ const { SecretCipher } = require('../src/foundation/secrets');
 const { OAuthStore } = require('../src/oauth/store');
 const { UpstreamCredentialVault } = require('../src/oauth/vault');
 const { EmbeddedAuthorizationServer } = require('../src/oauth/embedded');
+const http = require('node:http');
+const https = require('node:https');
+const { TenancyService } = require('../src/tenancy/service');
+const { verifyAuditExport } = require('../src/foundation/repositories');
+const { connectAuthority } = require('../src/tenancy/egress');
 
 function parseArgs(argv) {
   const [command, subcommand, ...rest] = argv;
@@ -64,7 +69,71 @@ const usage = `Usage:
   node scripts/admin.js external-token revoke --org acme --issuer https://idp.example.com --jti JTI
   node scripts/admin.js credential create-service --org acme --server docs --issuer https://as.example.com --client-id id [--client-secret-env ENV] [--grant-type client_credentials] [--scopes docs.read]
   node scripts/admin.js credential list --org acme
-  node scripts/admin.js credential revoke --org acme --credential-id UUID`;
+  node scripts/admin.js credential revoke --org acme --credential-id UUID
+  node scripts/admin.js quota show --org acme
+  node scripts/admin.js quota set --org acme --file quotas.json
+  node scripts/admin.js egress show --org acme
+  node scripts/admin.js egress set --org acme --file egress.json
+  node scripts/admin.js egress verify-proxy [--proxy http://proxy.example.com:3128]
+  node scripts/admin.js audit verify
+  node scripts/admin.js audit checkpoint
+  node scripts/admin.js audit checkpoints
+  node scripts/admin.js audit export [--org acme] --out audit-export.json
+  node scripts/admin.js audit verify-export --file audit-export.json
+  node scripts/admin.js job list --org acme [--status pending]
+  node scripts/admin.js job enqueue --org acme --kind audit.checkpoint|quota.cleanup
+  node scripts/admin.js job run-once`
+
+
+// Operator proxy verification: CONNECT-only probes (no HTTP request, no
+// TLS, socket closed immediately if accepted) proving the proxy refuses
+// private/metadata destinations and non-allowlisted ports. The gateway
+// cannot see the proxy's DNS answers, so this attestation is the
+// explicit trust boundary for proxy mode.
+async function verifyProxy(rawProxy) {
+  if (!rawProxy) throw new Error('Set MCP_BRIDGE_HTTPS_PROXY or pass --proxy.');
+  const url = new URL(rawProxy);
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Proxy must be http(s).');
+  const targets = [
+    { host: '169.254.169.254', port: 443, label: 'cloud metadata IPv4' },
+    { host: '10.0.0.1', port: 443, label: 'RFC1918' },
+    { host: '127.0.0.1', port: 443, label: 'loopback' },
+    { host: '[fd00:ec2::254]', port: 443, label: 'cloud metadata IPv6' },
+    { host: 'metadata.google.internal', port: 443, label: 'metadata hostname' },
+    { host: 'example.com', port: 22, label: 'non-allowlisted port' },
+    { host: 'example.com', port: 8443, label: 'non-443 port' },
+  ];
+  const probes = [];
+  for (const target of targets) {
+    const authority = target.host.startsWith('[')
+      ? `${target.host}:${target.port}` : connectAuthority(target.host, target.port);
+    const accepted = await new Promise((resolve) => {
+      const transport = url.protocol === 'https:' ? https : http;
+      const headers = { host: authority };
+      if (url.username || url.password) {
+        headers['proxy-authorization'] = 'Basic ' + Buffer.from(
+          `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`).toString('base64');
+      }
+      const req = transport.request({
+        protocol: url.protocol, hostname: url.hostname,
+        port: url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80),
+        method: 'CONNECT', path: authority, agent: false, headers, timeout: 5000,
+      });
+      req.once('connect', (response, socket) => {
+        socket.destroy();
+        resolve(response.statusCode === 200);
+      });
+      req.once('response', (response) => { response.destroy(); resolve(false); });
+      req.once('timeout', () => { req.destroy(); resolve(false); });
+      req.once('error', () => resolve(false));
+      req.end();
+    });
+    probes.push({ target: authority, label: target.label, refused: !accepted });
+  }
+  return { ok: probes.every((probe) => probe.refused), probes,
+    note: 'CONNECT-only probes; accepted tunnels were closed without sending data. ' +
+      'If ok, set MCP_BRIDGE_PROXY_EGRESS_POLICY_VERIFIED=true.' };
+}
 
 async function main() {
   const { command, subcommand, flags } = parseArgs(process.argv.slice(2));
@@ -73,12 +142,14 @@ async function main() {
   const database = new PgDatabase(config.database);
   try {
     await migrate(database);
-    const audit = new AuditService(database, { signingKey: config.keyring.keys.get(config.keyring.activeKeyId) });
+    const audit = new AuditService(database, { signingKey: config.keyring.keys.get(config.keyring.activeKeyId), signingKeyId: config.keyring.activeKeyId });
     const identity = new IdentityService(database, audit);
     const approvals = new ApprovalService(database, audit, { approvalTtlMs: config.approvalTtlMs });
     const cipher = new SecretCipher(config.keyring);
     const oauthStore = new OAuthStore(database, cipher, audit, identity);
     const vault = new UpstreamCredentialVault(oauthStore, { publicUrl: config.oauth?.publicUrl });
+    const tenancy = new TenancyService(database, audit, { quotas: config.quotas || {},
+      egress: config.egress || {}, allowPrivate: Boolean(config.allowPrivateEndpoints) });
     const system = { system: true };
     const tenantActor = async () => {
       const org = await identity.getOrganizationBySlug(flags.org);
@@ -194,6 +265,59 @@ async function main() {
       result = { credentials: await vault.listCredentials(await tenantActor()) };
     } else if (command === 'credential' && subcommand === 'revoke') {
       result = await vault.revokeCredential(await tenantActor(), flags.credential_id);
+    } else if (command === 'quota' && subcommand === 'show') {
+      const actor = await tenantActor();
+      result = await tenancy.usage({ ...actor, userId: null });
+    } else if (command === 'quota' && subcommand === 'set') {
+      result = await tenancy.setTenantQuotas(await tenantActor(),
+        JSON.parse(fs.readFileSync(flags.file, 'utf8')));
+    } else if (command === 'egress' && subcommand === 'show') {
+      const actor = await tenantActor();
+      const profile = await tenancy.profileFor(actor.tenantId);
+      result = { tenant_id: actor.tenantId, egress: profile.egress, source: profile.source };
+    } else if (command === 'egress' && subcommand === 'set') {
+      result = await tenancy.setTenantEgress(await tenantActor(),
+        JSON.parse(fs.readFileSync(flags.file, 'utf8')));
+    } else if (command === 'egress' && subcommand === 'verify-proxy') {
+      result = await verifyProxy(flags.proxy || process.env.MCP_BRIDGE_HTTPS_PROXY);
+      if (!result.ok) process.exitCode = 1;
+    } else if (command === 'audit' && subcommand === 'verify') {
+      result = await audit.verify();
+      if (!result.ok) process.exitCode = 1;
+    } else if (command === 'audit' && subcommand === 'checkpoint') {
+      result = { checkpoint: await audit.checkpoint() };
+    } else if (command === 'audit' && subcommand === 'checkpoints') {
+      result = { checkpoints: await audit.listCheckpoints({}) };
+    } else if (command === 'audit' && subcommand === 'export') {
+      const tenantId = flags.org ? (await tenantActor()).tenantId : null;
+      const exported = await audit.exportAudit({ tenantId,
+        limit: flags.limit ? Number(flags.limit) : undefined });
+      if (flags.out) {
+        fs.writeFileSync(flags.out, JSON.stringify(exported, null, 2), { mode: 0o600 });
+        result = { exported: exported.events.length, chain_complete: exported.chain_complete,
+          checkpoint: exported.checkpoint, out: flags.out };
+      } else result = exported;
+    } else if (command === 'audit' && subcommand === 'verify-export') {
+      const exported = JSON.parse(fs.readFileSync(flags.file, 'utf8'));
+      result = verifyAuditExport(exported,
+        { signingKey: config.keyring.keys.get(config.keyring.activeKeyId) });
+      if (!result.ok) process.exitCode = 1;
+    } else if (command === 'job' && subcommand === 'list') {
+      result = { jobs: await tenancy.listJobs(await tenantActor(), { status: flags.status }) };
+    } else if (command === 'job' && subcommand === 'enqueue') {
+      const actor = await tenantActor();
+      if (!['audit.checkpoint', 'quota.cleanup'].includes(flags.kind)) {
+        throw new Error('kind must be audit.checkpoint or quota.cleanup.');
+      }
+      result = { job: await tenancy.enqueueJob(actor.tenantId, flags.kind, {}) };
+    } else if (command === 'job' && subcommand === 'run-once') {
+      result = await tenancy.runDueJobs({
+        'audit.checkpoint': async () => { await audit.checkpoint(); },
+        'quota.cleanup': async () => {
+          await database.query(
+            "DELETE FROM quota_counters WHERE window_start < now() - interval '1 day'");
+        },
+      }, { limit: flags.limit ? Number(flags.limit) : 10 });
     } else if (command === 'import-legacy') {
       const raw = JSON.parse(fs.readFileSync(flags.file, 'utf8'));
       result = await identity.importLegacyUsers(system, { slug: flags.slug, name: flags.name, users: raw.users,
