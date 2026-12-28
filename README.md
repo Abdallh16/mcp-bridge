@@ -65,10 +65,14 @@ Environment: `MCP_BRIDGE_CONFIG` or `MCP_BRIDGE_CONFIG_JSON`, `MCP_BRIDGE_USERS_
 
 Config shape: `{policy, users:[{id,token,policy}], servers:[{id,name,description,endpoint,headersEnv,oauth,timeoutMs,maxConcurrent,policy}]}`.
 
+## Foundation stage (PostgreSQL, secrets, audit)
+
+Product mode adds a durable PostgreSQL foundation, tenant-scoped envelope-encrypted secrets, append-only hash-chained audit, migrations, structured redacted logging and `/health/live` + `/health/ready`. Legacy JSON/env mode remains the default compatibility path when `DATABASE_URL` is absent. Identity/organizations/roles, real write approvals, gateway OAuth/OIDC, quotas and scaling are later stages; this stage is not a production-ready multi-tenant claim. See [`docs/FOUNDATION.md`](docs/FOUNDATION.md) for setup, key rotation, backup/restore, migration/rollback and limits.
+
 ## Limits
 
 - Remote Streamable HTTP MCP servers only; no stdio subprocess servers.
-- Sessions, catalogs, dynamic servers and OAuth tokens are in memory. Restart disconnects them; replicas need sticky routing or an external store.
+- Sessions, catalogs, dynamic servers and upstream OAuth tokens are still in memory in this foundation stage. Restart disconnects them; replicas need sticky routing or later externalized state. PostgreSQL currently persists foundation tenants, encrypted secrets and audit only.
 - An authenticated user allowed dynamic servers can reach public HTTPS services on non-standard ports; keep dynamic servers off and use allowlists/egress rules for strict deployments.
 - `dns.lookup` cannot be cancelled; on abort/deadline its result is abandoned and never connected to.
 - Local tests cover mock/integration MCP and OAuth servers, TLS/SSE, CONNECT proxying, catalog concurrency and retry policy. Live compatibility was also checked with the official TypeScript MCP SDK against Microsoft Learn, Context7 and DeepWiki through an explicit egress proxy; ChatGPT, Claude Code and Cursor themselves were not live-tested.
