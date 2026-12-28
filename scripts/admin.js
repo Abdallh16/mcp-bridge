@@ -22,7 +22,10 @@ const { verifyAuditExport } = require('../src/foundation/repositories');
 const { connectAuthority } = require('../src/tenancy/egress');
 
 function parseArgs(argv) {
-  const [command, subcommand, ...rest] = argv;
+  const [command] = argv;
+  const hasSubcommand = argv[1] && !argv[1].startsWith('--');
+  const subcommand = hasSubcommand ? argv[1] : undefined;
+  const rest = argv.slice(hasSubcommand ? 2 : 1);
   const flags = {};
   for (let i = 0; i < rest.length; i += 1) {
     if (!rest[i].startsWith('--')) throw new Error(`Unexpected argument: ${rest[i]}`);

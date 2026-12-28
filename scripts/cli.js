@@ -450,7 +450,10 @@ async function cmdBackup(flags) {
       print({ ok: false, executed: false, reason: 'pg_dump not found on PATH', guidance });
       process.exit(2);
     }
-    if (!process.env.DATABASE_URL) fail('DATABASE_URL is required for a physical backup.');
+    if (!process.env.DATABASE_URL) {
+      print({ ok: false, executed: false, reason: 'DATABASE_URL is required for a physical backup', guidance });
+      process.exit(2);
+    }
     const result = spawnSync('pg_dump',
       ['--format=custom', `--file=${flags.out}`, process.env.DATABASE_URL],
       { stdio: 'inherit' });
@@ -506,7 +509,10 @@ async function cmdRestore(flags) {
       print({ ok: false, executed: false, reason: 'pg_restore not found on PATH', guidance });
       process.exit(2);
     }
-    if (!process.env.DATABASE_URL) fail('DATABASE_URL is required for a physical restore.');
+    if (!process.env.DATABASE_URL) {
+      print({ ok: false, executed: false, reason: 'DATABASE_URL is required for a physical restore', guidance });
+      process.exit(2);
+    }
     const result = spawnSync('pg_restore',
       ['--clean', '--if-exists', `--dbname=${process.env.DATABASE_URL}`, flags.file],
       { stdio: 'inherit' });
