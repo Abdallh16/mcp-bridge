@@ -13,8 +13,11 @@ const { handleAdminApi } = require('./identity/admin-api');
 const { catalogDigestForTool, argumentsDigest } = require('./approvals/service');
 const { canonicalJson, sha256Hex } = require('./foundation/canonical');
 const approvalHttp = require('./approvals/http');
+const { normalizeOAuthConfig, GATEWAY_SCOPES } = require('./oauth/config');
+const { ExternalOidcVerifier } = require('./oauth/external');
+const { EmbeddedAuthorizationServer, PAGE_HEADERS: OAUTH_PAGE_HEADERS, escapeHtml, parseCookies } = require('./oauth/embedded');
 
-const VERSION = '2.3.0-approvals.1';
+const VERSION = '2.4.0-oauth.1';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18','2025-03-26','2024-11-05'];
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const FORWARDED_HEADERS = new Set(['authorization', 'x-api-key']);
@@ -104,12 +107,18 @@ function normalizeServers(raw, env={}) {
         clientSecret: secretEnv?env[secretEnv]:o.clientSecret,
         redirectUri:o.redirectUri||o.redirect_uri, scopes:stringArray(o.scopes,`servers[${i}].oauth.scopes`)||[],
         resource:o.resource, grantType:o.grantType||o.grant_type,
+        // Product mode: shared config credentials are used only when the
+        // operator explicitly declares them an organization service account.
+        credentialMode: o.credentialMode||o.credential_mode,
+        approvedEndpointOrigins: stringArray(o.approvedEndpointOrigins||o.approved_endpoint_origins,`servers[${i}].oauth.approvedEndpointOrigins`)||[],
         refreshToken: o.refreshTokenEnv?env[o.refreshTokenEnv]:o.refreshToken,
       };
+      if(oauth.credentialMode!==undefined&&!['service','user'].includes(oauth.credentialMode)) throw new Error(`servers[${i}].oauth.credentialMode must be service or user.`);
       if(secretEnv&&!oauth.clientSecret) throw new Error(`servers[${i}] references a missing OAuth secret.`);
       if(o.refreshTokenEnv&&!oauth.refreshToken) throw new Error(`servers[${i}] references a missing OAuth refresh token.`);
     }
     return {id,name:String(srv.name||id).slice(0,128),description:String(srv.description||'').slice(0,1000),endpoint:srv.endpoint,headers,oauth,
+      credentialMode: srv.credentialMode||srv.credential_mode,
       timeoutMs:srv.timeoutMs?parsePositiveInt(srv.timeoutMs,30000,300000):undefined,
       maxConcurrent:srv.maxConcurrent?parsePositiveInt(srv.maxConcurrent,5,1000):undefined,
       policy:normalizePolicy(srv.policy||{},`servers[${i}].policy`)};
@@ -186,6 +195,7 @@ function configFromEnv(env = process.env) {
     cleanupIntervalMs: parsePositiveInt(env.MCP_BRIDGE_CLEANUP_INTERVAL_MS, 60_000, 3_600_000),
     protocolVersion,
     httpsProxy: env.MCP_BRIDGE_HTTPS_PROXY || '',
+    oauth: foundation.oauth,
     foundation,
   };
 }
@@ -589,7 +599,7 @@ function createGateway(userConfig = {}) {
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
     users: [], servers: [], policy: normalizePolicy({}, 'policy'),
     catalogTtlMs: 300000, maxCatalogItems: 2000, maxSearchResults: 20,
-    auditEnabled: true, auditFile: '', auditLog: null, foundation: null,
+    auditEnabled: true, auditFile: '', auditLog: null, foundation: null, oauth: null,
     dnsLookup: dns.lookup,
     httpsProxy: '',
     transportImpl: null,
@@ -606,14 +616,30 @@ function createGateway(userConfig = {}) {
   const clientSessions = new Map();
   const registries = new Map();
   const oauthFlows = new Map();
+  // Stage 4 gateway OAuth. Config comes from env (via foundation) or
+  // programmatically; it requires the product foundation for persistence.
+  config.oauth = config.oauth && config.oauth.mode
+    ? config.oauth : normalizeOAuthConfig(config.oauth || { mode: 'off' });
+  if (config.oauth.mode !== 'off' &&
+      !(config.foundation?.mode === 'product' && config.foundation.oauthStore)) {
+    throw new Error('Gateway OAuth requires product mode with the OAuth store.');
+  }
+  let externalVerifier = null;
+  let embeddedAuthServer = null;
+  let oauthReadyPromise = null;
   const rateBuckets = new Map();
   const concurrentByClient = new Map();
   let concurrentRequests = 0;
   let pendingConnects = 0;
   const pendingByPrincipal = new Map();
 
+  let lastOAuthCleanup = 0;
   function cleanup() {
     const now = config.now();
+    if (config.foundation?.oauthStore && now - lastOAuthCleanup > 10 * 60000) {
+      lastOAuthCleanup = now;
+      config.foundation.oauthStore.cleanupExpired().catch(() => {});
+    }
     for (const [id, session] of sessions) {
       if (session.expiresAt <= now) sessions.delete(id);
     }
@@ -644,15 +670,35 @@ function createGateway(userConfig = {}) {
     if (!config.token && config.users.length === 0) return { id: 'unauthenticated', authenticated: false, policy: config.policy };
     throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
   }
+  function wwwAuthenticate() {
+    if (config.oauth.mode === 'off' || !config.oauth.publicUrl) return 'Bearer';
+    return `Bearer resource_metadata="${config.oauth.publicUrl}/.well-known/oauth-protected-resource", scope="mcp:read mcp:call"`;
+  }
   async function principalFor(req) {
     const identity = config.foundation?.identity;
     if (config.foundation?.mode === 'product' && identity) {
       const header = req.headers.authorization || '';
       const match = /^Bearer[ \t]+([^\s]+)$/i.exec(header);
-      if (!match || match[1].length > 4096) throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
-      try { return await identity.authenticate(match[1]); }
-      catch (error) {
-        if (error?.status === 401) throw new BridgeError('UNAUTHORIZED', 'A valid Bearer token is required.', 401);
+      if (!match || match[1].length > 8192) throw new BridgeError('UNAUTHORIZED', 'A valid Bearer ' + 'token is required.', 401);
+      const presented = match[1];
+      // Routing only (never authorization): API tokens carry the mb_ prefix;
+      // JWTs go to the external verifier, which verifies signature, issuer,
+      // audience and expiry with jose; anything else is tried as an embedded
+      // opaque access token, then as an imported legacy API token.
+      const isApiToken = presented.startsWith('mb_');
+      const jwtParts = presented.split('.');
+      const looksJwt = jwtParts.length === 3 && jwtParts.every((p) => /^[A-Za-z0-9_-]+$/.test(p));
+      try {
+        if (!isApiToken && looksJwt && externalVerifier) {
+          return await externalVerifier.authenticate(presented);
+        }
+        if (!isApiToken && embeddedAuthServer) {
+          try { return await embeddedAuthServer.authenticate(presented); }
+          catch (error) { if (error?.status !== 401) throw error; }
+        }
+        return await identity.authenticate(presented);
+      } catch (error) {
+        if (error?.status === 401) throw new BridgeError('UNAUTHORIZED', 'A valid Bearer ' + 'token is required.', 401);
         throw error;
       }
     }
@@ -1468,28 +1514,130 @@ function createGateway(userConfig = {}) {
     const response = await remoteRequest(fake, {}, signal, { method, rawBody: body, headers, contentType, accept: 'application/json', expectJsonRpc: false, timeoutMs });
     return response.data;
   }
+  // Raw pinned request for OAuth libraries (openid-client / jose): same
+  // DNS validation, socket pinning, proxy policy, redirect rejection, size
+  // and deadline limits as MCP traffic, but non-2xx statuses are returned
+  // (OAuth error responses are protocol data for the library, never
+  // reflected to gateway callers).
+  async function rawRemoteRequest(url, { method = 'GET', headers = {}, body = '', signal, timeoutMs } = {}) {
+    const deadline = Date.now() + (timeoutMs || config.requestTimeoutMs);
+    const resolved = await resolveEndpoint(url, { ...config, signal, deadline });
+    const requestHeaders = { accept: 'application/json', ...headers };
+    let lastError = null;
+    for (const address of resolved.addresses.slice(0, 4)) {
+      if (signal?.aborted) throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+      let response;
+      try {
+        response = await pinnedRequest({ resolved, address, headers: requestHeaders, body, signal, deadline, method });
+      } catch (error) {
+        if (error?.code === 'BRIDGE_TIMEOUT') throw new BridgeError('TIMEOUT', 'The remote request timed out.', 504);
+        if (error?.code === 'BRIDGE_CLIENT_ABORT' || signal?.aborted) {
+          throw new BridgeError('CLIENT_ABORTED', 'Client disconnected.', 499);
+        }
+        lastError = error;
+        if (Date.now() >= deadline) break;
+        continue;
+      }
+      const status = response.statusCode ?? response.status;
+      if (REDIRECT_STATUSES.has(status)) {
+        response.destroy?.();
+        throw new BridgeError('CONNECT_FAILED', 'Redirects from OAuth endpoints are not allowed.', 502);
+      }
+      const text = await readRemoteBody(response, deadline, signal);
+      const responseHeaders = {};
+      const rawHeaders = response.headers || {};
+      if (typeof rawHeaders.forEach === 'function') rawHeaders.forEach((v, k) => { responseHeaders[k.toLowerCase()] = v; });
+      else for (const [k, v] of Object.entries(rawHeaders)) responseHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v;
+      return { status, headers: responseHeaders, text };
+    }
+    void lastError;
+    throw new BridgeError('CONNECT_FAILED', 'Could not reach the remote OAuth endpoint.', 502);
+  }
+  // Fetch-API adapter over rawRemoteRequest for openid-client/jose customFetch.
+  async function pinnedFetch(url, options = {}) {
+    const headers = {};
+    const rawHeaders = options.headers || {};
+    if (typeof rawHeaders.forEach === 'function') rawHeaders.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+    else if (Array.isArray(rawHeaders)) for (const [k, v] of rawHeaders) headers[String(k).toLowerCase()] = v;
+    else for (const [k, v] of Object.entries(rawHeaders)) headers[k.toLowerCase()] = v;
+    let body = '';
+    if (options.body !== undefined && options.body !== null) {
+      body = typeof options.body === 'string' ? options.body
+        : options.body instanceof URLSearchParams ? options.body.toString()
+        : Buffer.isBuffer(options.body) ? options.body.toString('utf8')
+        : String(options.body);
+    }
+    const result = await rawRemoteRequest(String(url), {
+      method: options.method || 'GET', headers, body, signal: options.signal || null,
+    });
+    return new Response(result.text, { status: result.status, headers: result.headers });
+  }
+  async function fetchJsonPinned(url, { signal, timeoutMs } = {}) {
+    return secureJsonRequest(url, { signal, timeoutMs });
+  }
+  // Attach egress transport to the vault and build gateway OAuth verifiers.
+  // Defined here because the gateway owns SSRF/proxy policy.
+  if (config.foundation?.vault) {
+    config.foundation.vault.transport = { fetchJson: fetchJsonPinned, pinnedFetch };
+    config.foundation.vault.publicUrl = config.oauth.publicUrl;
+    config.foundation.vault.allowPrivate = config.allowPrivateEndpoints;
+  }
+  if (config.oauth.external) {
+    externalVerifier = new ExternalOidcVerifier(config.oauth.external,
+      config.foundation.oauthStore, config.foundation.identity,
+      { fetchJson: fetchJsonPinned, pinnedFetch });
+  }
+  if (config.oauth.embedded) {
+    embeddedAuthServer = new EmbeddedAuthorizationServer(config.oauth.embedded,
+      config.foundation.oauthStore, config.foundation.identity,
+      { resource: config.oauth.resource });
+  }
+  function oauthReady() {
+    if (!embeddedAuthServer) return Promise.resolve(null);
+    if (!oauthReadyPromise) oauthReadyPromise = embeddedAuthServer.init();
+    return oauthReadyPromise;
+  }
+  // Legacy/shared-config upstream OAuth discovery, now issuer/origin
+  // pinned: metadata must claim the configured issuer (or, for
+  // protected-resource discovery, the advertised authorization server),
+  // and endpoints must share the issuer origin unless the operator listed
+  // the exact cross-origin origins in oauth.approvedEndpointOrigins.
   async function discoverOAuth(state, signal) {
     const oauth = state.oauth; if (!oauth) return null;
-    if (oauth.authorizationEndpoint && oauth.tokenEndpoint) return oauth;
+    if (oauth.authorizationEndpoint && oauth.tokenEndpoint && oauth.discoveryValidated) return oauth;
+    const { validateUpstreamMetadata } = require('./oauth/vault');
     let metadata = null;
-    if (oauth.issuer) {
-      const issuer = oauth.issuer.replace(/\/$/, '');
-      metadata = await secureJsonRequest(`${issuer}/.well-known/oauth-authorization-server`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null)
-        || await secureJsonRequest(`${issuer}/.well-known/openid-configuration`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
+    let expectedIssuer = oauth.issuer ? oauth.issuer.replace(/\/$/, '') : null;
+    if (expectedIssuer) {
+      metadata = await secureJsonRequest(`${expectedIssuer}/.well-known/oauth-authorization-server`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null)
+        || await secureJsonRequest(`${expectedIssuer}/.well-known/openid-configuration`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
     }
-    if (!metadata) {
+    if (!metadata && !oauth.tokenEndpoint) {
       const origin = new URL(state.definition.endpoint).origin;
       const resourceMeta = await secureJsonRequest(`${origin}/.well-known/oauth-protected-resource`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
       const authServer = resourceMeta?.authorization_servers?.[0];
       if (authServer) {
-        const issuer = String(authServer).replace(/\/$/, '');
-        metadata = await secureJsonRequest(`${issuer}/.well-known/oauth-authorization-server`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
+        expectedIssuer = String(authServer).replace(/\/$/, '');
+        metadata = await secureJsonRequest(`${expectedIssuer}/.well-known/oauth-authorization-server`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null)
+          || await secureJsonRequest(`${expectedIssuer}/.well-known/openid-configuration`, { signal, timeoutMs: state.definition.timeoutMs }).catch(() => null);
         if (resourceMeta.resource && !oauth.resource) oauth.resource = resourceMeta.resource;
       }
     }
-    if (metadata) {
-      oauth.authorizationEndpoint = oauth.authorizationEndpoint || metadata.authorization_endpoint;
-      oauth.tokenEndpoint = oauth.tokenEndpoint || metadata.token_endpoint;
+    if (metadata || oauth.tokenEndpoint) {
+      const validated = validateUpstreamMetadata(metadata || {
+        issuer: expectedIssuer || new URL(oauth.tokenEndpoint).origin,
+        authorization_endpoint: oauth.authorizationEndpoint,
+        token_endpoint: oauth.tokenEndpoint,
+      }, {
+        issuer: expectedIssuer || (oauth.tokenEndpoint ? new URL(oauth.tokenEndpoint).origin : null),
+        authorization_endpoint: oauth.authorizationEndpoint,
+        token_endpoint: oauth.tokenEndpoint,
+        approved_endpoint_origins: oauth.approvedEndpointOrigins || [],
+      }, { allowPrivate: config.allowPrivateEndpoints });
+      oauth.issuer = validated.issuer;
+      oauth.authorizationEndpoint = validated.authorization_endpoint || oauth.authorizationEndpoint;
+      oauth.tokenEndpoint = validated.token_endpoint;
+      oauth.discoveryValidated = true;
     }
     return oauth;
   }
@@ -1511,6 +1659,34 @@ function createGateway(userConfig = {}) {
     if (typeof data.refresh_token === 'string' && data.refresh_token) oauth.refreshToken = data.refresh_token;
     return oauth.accessToken;
   }
+  function sharedCredentialAllowed(state) {
+    // Legacy mode keeps the historical shared-config behavior. Product mode
+    // requires an explicit organization service-account declaration.
+    if (config.foundation?.mode !== 'product') return true;
+    return state.definition.oauth?.credentialMode === 'service' ||
+      state.definition.credentialMode === 'service';
+  }
+  // Resolve upstream auth headers for one request. Product mode order:
+  // per-user vault credential, explicit org service vault credential, then
+  // shared config only when declared a service account. Otherwise the
+  // caller must authorize their own upstream account.
+  async function upstreamAuthHeaders(principal, state, signal) {
+    if (config.foundation?.mode === 'product' && principal.tenantId && config.foundation.vault) {
+      const resolved = await config.foundation.vault.getAccessToken(principal, state.definition.id, { signal });
+      if (resolved?.headers) return { ...resolved.headers };
+      if (resolved?.token) return { authorization: `Bearer ${resolved.token}` };
+      if (!sharedCredentialAllowed(state) &&
+          (state.oauth || state.upstream.headers.authorization || state.upstream.headers['x-api-key'])) {
+        throw new BridgeError('AUTH_REQUIRED',
+          'This server requires your own upstream credential in product mode; shared config credentials are not used unless declared an organization service account.', 401);
+      }
+    }
+    if (state.oauth) {
+      const token = await ensureOAuthToken(state, signal);
+      if (token) return { authorization: `Bearer ${token}` };
+    }
+    return {};
+  }
   async function ensureOAuthToken(state, signal) {
     if (!state.oauth) return null;
     if (state.oauth.accessToken && state.oauth.expiresAt > config.now()) return state.oauth.accessToken;
@@ -1530,9 +1706,14 @@ function createGateway(userConfig = {}) {
     state.active += 1;
     const started = Date.now();
     try {
-      const token = await ensureOAuthToken(state, signal);
-      if (token) state.upstream.headers = { ...state.upstream.headers, authorization: `Bearer ${token}` };
-      const response = await remoteRequest(state.upstream, { jsonrpc: '2.0', id: crypto.randomUUID(), method, params }, signal);
+      const authHeaders = await upstreamAuthHeaders(principal, state, signal);
+      const baseHeaders = { ...state.upstream.headers };
+      if (config.foundation?.mode === 'product' && !sharedCredentialAllowed(state)) {
+        delete baseHeaders.authorization; delete baseHeaders['x-api-key'];
+      }
+      const response = await remoteRequest(
+        { ...state.upstream, headers: { ...baseHeaders, ...authHeaders } },
+        { jsonrpc: '2.0', id: crypto.randomUUID(), method, params }, signal);
       state.upstream.sessionId = response.sessionId;
       state.lastUsedAt = new Date(config.now()).toISOString(); state.lastErrorType = null;
       const result = unwrapRemote(response.data);
@@ -1549,14 +1730,18 @@ function createGateway(userConfig = {}) {
     if (state.connected) return state;
     if (state.connecting) return state.connecting;
     state.connecting = (async () => {
-      const token = await ensureOAuthToken(state, signal);
-      if (token) state.upstream.headers = { ...state.upstream.headers, authorization: `Bearer ${token}` };
-      const initialized = await remoteRequest(state.upstream, { jsonrpc:'2.0', id:crypto.randomUUID(), method:'initialize', params:{ protocolVersion: config.protocolVersion, capabilities:{}, clientInfo:{name:'mcp-bridge',version:VERSION} } }, signal);
+      const authHeaders = await upstreamAuthHeaders(principal, state, signal);
+      const baseHeaders = { ...state.upstream.headers };
+      if (config.foundation?.mode === 'product' && !sharedCredentialAllowed(state)) {
+        delete baseHeaders.authorization; delete baseHeaders['x-api-key'];
+      }
+      const upstream = { ...state.upstream, headers: { ...baseHeaders, ...authHeaders } };
+      const initialized = await remoteRequest(upstream, { jsonrpc:'2.0', id:crypto.randomUUID(), method:'initialize', params:{ protocolVersion: config.protocolVersion, capabilities:{}, clientInfo:{name:'mcp-bridge',version:VERSION} } }, signal);
       const result = unwrapRemote(initialized.data);
       state.upstream.sessionId = initialized.sessionId;
       state.upstream.protocolVersion = typeof result?.protocolVersion === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(result.protocolVersion) ? result.protocolVersion : config.protocolVersion;
       state.serverInfo = capStoredJson(result?.serverInfo); state.capabilities = capStoredJson(result?.capabilities) || {};
-      await remoteRequest(state.upstream, { jsonrpc:'2.0', method:'notifications/initialized', params:{} }, signal).catch(e => { if (e?.type==='CLIENT_ABORTED') throw e; });
+      await remoteRequest({ ...upstream, sessionId: state.upstream.sessionId, protocolVersion: state.upstream.protocolVersion }, { jsonrpc:'2.0', method:'notifications/initialized', params:{} }, signal).catch(e => { if (e?.type==='CLIENT_ABORTED') throw e; });
       state.connected = true; state.lastUsedAt = new Date(config.now()).toISOString(); state.lastErrorType = null;
       return state;
     })().catch(error => { state.connected=false; state.lastErrorType=error?.type||'CONNECT_FAILED'; throw error; })
@@ -1822,22 +2007,36 @@ function createGateway(userConfig = {}) {
     throw new BridgeError('UNKNOWN_TOOL','Unknown gateway tool.',404);
   }
   async function startOAuth(principal, serverId, signal) {
+    if (config.foundation?.mode === 'product' && principal.tenantId && config.foundation.vault) {
+      const state = getState(principal, serverId);
+      void state;
+      return config.foundation.vault.startFlow(principal, serverId, { signal });
+    }
     const state=getState(principal,serverId); await discoverOAuth(state,signal);
     const oauth=state.oauth;
     if(!oauth?.authorizationEndpoint||!oauth.clientId||!oauth.redirectUri) throw new BridgeError('AUTH_REQUIRED','OAuth authorization-code flow is not fully configured.',502);
     const verifier=crypto.randomBytes(48).toString('base64url');
     const challenge=crypto.createHash('sha256').update(verifier).digest('base64url');
     const stateValue=crypto.randomBytes(32).toString('base64url');
-    oauthFlows.set(stateValue,{principalId:principal.id,serverId,verifier,expiresAt:config.now()+10*60*1000});
+    const nonce=crypto.randomBytes(32).toString('base64url');
+    oauthFlows.set(stateValue,{principalId:principal.id,serverId,verifier,nonce,expiresAt:config.now()+10*60*1000});
     const url=new URL(oauth.authorizationEndpoint);
     url.searchParams.set('response_type','code'); url.searchParams.set('client_id',oauth.clientId);
     url.searchParams.set('redirect_uri',oauth.redirectUri); url.searchParams.set('state',stateValue);
+    url.searchParams.set('nonce',nonce);
     url.searchParams.set('code_challenge',challenge); url.searchParams.set('code_challenge_method','S256');
     if(oauth.scopes.length) url.searchParams.set('scope',oauth.scopes.join(' '));
     if(oauth.resource) url.searchParams.set('resource',oauth.resource);
     return { authorization_url:url.toString(), expires_in_seconds:600 };
   }
   async function completeOAuth(principal, body, signal) {
+    if (config.foundation?.mode === 'product' && principal.tenantId && config.foundation.vault) {
+      const result = await config.foundation.vault.completeFlow({
+        state: body.state, code: body.code, iss: body.iss, principal, signal });
+      const state = registryFor(principal).get(result.server_id);
+      if (state) { state.connected=false; state.upstream.sessionId=null; state.upstream.protocolVersion=null; state.catalog=null; }
+      return result;
+    }
     const flow=oauthFlows.get(body.state);
     if(!flow||flow.principalId!==principal.id||flow.serverId!==body.server_id||flow.expiresAt<=config.now()) throw new BridgeError('AUTH_REQUIRED','OAuth state is invalid or expired.',401);
     oauthFlows.delete(body.state);
@@ -1985,11 +2184,12 @@ function createGateway(userConfig = {}) {
   }
 
   function sendRpcError(res, id, error) {
-    const status = error instanceof BridgeError ? error.status : 500;
-    const type = error instanceof BridgeError ? error.type : 'INTERNAL_ERROR';
-    const rawMessage = error instanceof BridgeError ? error.message : 'Internal server error.';
+    const status = Number.isInteger(error?.status) ? error.status : 500;
+    const type = error?.type || error?.code || 'INTERNAL_ERROR';
+    const rawMessage = status >= 500 && !(error instanceof BridgeError) && !error?.type
+      ? 'Internal server error.' : (error?.message || 'Internal server error.');
     const message = redactSecrets(rawMessage, [config.token]).slice(0, 500);
-    const headers = status === 401 ? { 'www-authenticate': 'Bearer' } : {};
+    const headers = status === 401 ? { 'www-authenticate': wwwAuthenticate() } : {};
     sendJson(res, status, {
       jsonrpc: '2.0',
       id: id === undefined ? null : id,
@@ -2106,6 +2306,160 @@ function createGateway(userConfig = {}) {
     if (req.method === 'GET' && url.pathname === '/mcp') {
       return sendJson(res,405,{jsonrpc:'2.0',id:null,error:{code:-32000,message:'Server-initiated SSE streams are not offered; use POST /mcp.',data:{type:'METHOD_NOT_ALLOWED'}}},{allow:'POST, DELETE'});
     }
+    // ---- Stage 4 gateway OAuth routes -----------------------------------
+    const secureCookie = Boolean(req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https');
+    async function readFormBody(request) {
+      const chunks = []; let total = 0;
+      for await (const chunk of request) {
+        total += chunk.length;
+        if (total > 65536) throw new BridgeError('REQUEST_TOO_LARGE', 'Form body too large.', 413);
+        chunks.push(chunk);
+      }
+      const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+      return Object.fromEntries(params.entries());
+    }
+    if (req.method === 'GET' && config.oauth.mode !== 'off' &&
+        ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].includes(url.pathname)) {
+      const servers = [];
+      if (config.oauth.embedded) servers.push(config.oauth.publicUrl);
+      if (config.oauth.external) servers.push(config.oauth.external.issuer);
+      return sendJson(res, 200, {
+        resource: config.oauth.resource,
+        authorization_servers: servers,
+        scopes_supported: GATEWAY_SCOPES,
+        bearer_methods_supported: ['header'],
+        resource_name: 'mcp-bridge',
+      });
+    }
+    if (req.method === 'GET' && config.oauth.embedded &&
+        url.pathname === '/.well-known/oauth-authorization-server') {
+      const issuer = config.oauth.publicUrl;
+      return sendJson(res, 200, {
+        issuer,
+        authorization_endpoint: `${issuer}/auth`,
+        token_endpoint: `${issuer}/token`,
+        jwks_uri: `${issuer}/jwks`,
+        userinfo_endpoint: `${issuer}/me`,
+        revocation_endpoint: `${issuer}/token/revocation`,
+        introspection_endpoint: `${issuer}/token/introspection`,
+        ...(config.oauth.embedded.dynamicRegistration
+          ? { registration_endpoint: `${issuer}/reg` } : {}),
+        scopes_supported: ['openid', 'profile', 'email', 'offline_access', ...GATEWAY_SCOPES],
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
+        id_token_signing_alg_values_supported: ['RS256'],
+        subject_types_supported: ['public'],
+        authorization_response_iss_parameter_supported: true,
+      });
+    }
+    const interactionMatch = /^\/interaction\/([^/]+)$/.exec(url.pathname);
+    if (interactionMatch && embeddedAuthServer) {
+      try {
+        checkRateLimit(`oauth-interaction|${clientKey(req)}`, Math.min(config.rateLimitMax, 60));
+        return await embeddedAuthServer.handleInteraction(req, res,
+          decodeURIComponent(interactionMatch[1]), { readFormBody, secure: secureCookie });
+      } catch (error) {
+        const status = error?.status || 500;
+        return sendJson(res, status, { error: { type: error?.type || 'INTERNAL_ERROR',
+          message: status >= 500 ? 'Internal server error.' : error.message } });
+      }
+    }
+    if (embeddedAuthServer &&
+        (['/.well-known/openid-configuration', '/auth', '/token', '/jwks', '/me', '/reg',
+          '/token/introspection', '/token/revocation', '/session/end'].includes(url.pathname) ||
+         url.pathname.startsWith('/auth/'))) {
+      try {
+        checkRateLimit(`oauth-provider|${clientKey(req)}`, Math.max(config.rateLimitMax, 300));
+        await oauthReady();
+        return embeddedAuthServer.callback(req, res);
+      } catch (error) {
+        const status = error?.status || 500;
+        return sendJson(res, status, { error: status >= 500 ? 'server_error' : (error?.type || 'invalid_request'),
+          error_description: status >= 500 ? 'Internal server error.' : error.message });
+      }
+    }
+    if (url.pathname === '/oauth/upstream/start' || url.pathname === '/oauth/upstream/callback') {
+      const vault = config.foundation?.vault;
+      if (config.foundation?.mode !== 'product' || !vault) {
+        return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Upstream OAuth browser flow is available in product mode only.', 404));
+      }
+      try {
+        checkRateLimit(`oauth-upstream|${clientKey(req)}`, Math.min(config.rateLimitMax, 60));
+        if (req.method === 'GET' && url.pathname === '/oauth/upstream/start') {
+          const serverId = url.searchParams.get('server_id') || '';
+          const csrf = crypto.randomBytes(32).toString('base64url');
+          res.writeHead(200, { ...OAUTH_PAGE_HEADERS,
+            'set-cookie': `mcp_bridge_upstream_csrf=${csrf}; HttpOnly; SameSite=Strict; Path=/oauth/upstream; Max-Age=600${secureCookie ? '; Secure' : ''}` });
+          return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>mcp-bridge upstream authorization</title></head><body>
+<h1>Authorize upstream server</h1>
+<p>Sign in with your gateway API token to authorize your own upstream
+account for server <code>${escapeHtml(serverId)}</code>. Your upstream tokens
+are stored encrypted and are never shared with other users.</p>
+<form method="post" action="/oauth/upstream/start">
+<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+<label>Server <input name="server_id" value="${escapeHtml(serverId)}" required></label><br>
+<label>API token <input name="token" type="password" autocomplete="off" required></label><br>
+<button type="submit">Continue to upstream authorization</button>
+</form></body></html>`);
+        }
+        if (req.method === 'POST' && url.pathname === '/oauth/upstream/start') {
+          const form = await readFormBody(req);
+          const cookies = parseCookies(req);
+          const expected = cookies.mcp_bridge_upstream_csrf || '';
+          const presented = String(form.csrf || '');
+          const csrfOk = expected.length >= 32 && presented.length === expected.length &&
+            crypto.timingSafeEqual(
+              Buffer.from(crypto.createHash('sha256').update(presented).digest('hex'), 'hex'),
+              Buffer.from(crypto.createHash('sha256').update(expected).digest('hex'), 'hex'));
+          const origin = req.headers.origin;
+          const originOk = !origin || !config.oauth.publicUrl ||
+            origin === new URL(config.oauth.publicUrl).origin;
+          if (!csrfOk || !originOk) throw new BridgeError('FORBIDDEN', 'CSRF check failed.', 403);
+          let principal;
+          try { principal = await config.foundation.identity.authenticate(String(form.token || '')); }
+          catch { throw new BridgeError('UNAUTHORIZED', 'A valid API token is required.', 401); }
+          if (principal.mustRotate) throw new BridgeError('TOKEN_ROTATION_REQUIRED', 'Rotate this token first.', 403);
+          if (!(principal.scopes || []).includes('mcp:call')) {
+            throw new BridgeError('FORBIDDEN', 'mcp:call scope is required.', 403);
+          }
+          const browserBinding = crypto.randomBytes(32).toString('base64url');
+          const started = await vault.startFlow(principal, String(form.server_id || ''),
+            { browserBinding });
+          res.writeHead(303, { location: started.authorization_url, 'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+            'set-cookie': `mcp_bridge_upstream_flow=${browserBinding}; HttpOnly; SameSite=Lax; Path=/oauth/upstream; Max-Age=600${secureCookie ? '; Secure' : ''}` });
+          return res.end();
+        }
+        if (req.method === 'GET' && url.pathname === '/oauth/upstream/callback') {
+          const cookies = parseCookies(req);
+          const result = await vault.completeFlow({
+            state: url.searchParams.get('state'), code: url.searchParams.get('code'),
+            iss: url.searchParams.get('iss'),
+            browserBinding: cookies.mcp_bridge_upstream_flow || null });
+          const state = [...registries.values()].flatMap((r) => [...r.values()])
+            .find((entry) => entry.definition.id === result.server_id);
+          if (state) { state.connected = false; state.upstream.sessionId = null; state.catalog = null; }
+          res.writeHead(200, { ...OAUTH_PAGE_HEADERS,
+            'set-cookie': `mcp_bridge_upstream_flow=; HttpOnly; SameSite=Lax; Path=/oauth/upstream; Max-Age=0${secureCookie ? '; Secure' : ''}` });
+          return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>mcp-bridge upstream authorized</title></head><body>
+<h1>Upstream account authorized</h1>
+<p>Server <code>${escapeHtml(result.server_id)}</code> is now authorized for your
+account. You can close this tab.</p></body></html>`);
+        }
+        return sendRpcError(res, null, new BridgeError('NOT_FOUND', 'Unknown upstream OAuth route.', 404));
+      } catch (error) {
+        const status = error?.status || 500;
+        res.writeHead(status, OAUTH_PAGE_HEADERS);
+        return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>mcp-bridge upstream authorization failed</title></head><body>
+<h1>Authorization failed</h1><p>${escapeHtml(error?.type ? error.message : 'Internal server error.')}</p>
+</body></html>`);
+      }
+    }
     if (url.pathname === '/approvals' || url.pathname.startsWith('/approvals/')) {
       const approvals = config.foundation?.approvals;
       const identity = config.foundation?.identity;
@@ -2199,13 +2553,13 @@ function createGateway(userConfig = {}) {
       }
       if (isAdminApi) {
         try {
-          const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams);
+          const admin = await handleAdminApi(config.foundation?.identity, config.foundation?.approvals, principal, req.method, url.pathname, body, url.searchParams, { store: config.foundation?.oauthStore, vault: config.foundation?.vault });
           return sendJson(res, admin.status, admin.body);
         } catch (error) {
           const status = error?.status || 500;
           return sendJson(res, status, { error: { type: error?.type || error?.code || 'INTERNAL_ERROR',
             message: status >= 500 ? 'Internal server error.' : redactSecrets(error.message || 'Request failed.', [config.token]).slice(0,500) } },
-            status === 401 ? { 'www-authenticate': 'Bearer' } : {});
+            status === 401 ? { 'www-authenticate': wwwAuthenticate() } : {});
         }
       }
       rpcId = body.id === undefined ? null : body.id;
@@ -2269,6 +2623,8 @@ function createGateway(userConfig = {}) {
     sessions,
     rateBuckets,
     cleanup,
+    ready: oauthReady,
+    oauth: { externalVerifier, embeddedAuthServer },
     // Exposed for resource-lifecycle tests (listener/timer accounting).
     internals: { readRemoteBody, readBody },
   };

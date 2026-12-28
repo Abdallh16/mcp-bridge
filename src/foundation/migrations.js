@@ -333,6 +333,177 @@ CREATE INDEX approval_web_sessions_expiry_idx ON approval_web_sessions (expires_
   WHERE revoked_at IS NULL;
 `,
   },
+  {
+    version: 4,
+    name: 'gateway_oauth_upstream_credential_vault',
+    sql: `
+-- Stage 4: gateway OAuth/OIDC (external resource-server + embedded
+-- authorization server) and per-tenant/user upstream credential isolation.
+-- All secret-bearing payloads are envelope-encrypted with the Stage 1 cipher
+-- (key_id/wrapped_key/.../ciphertext/nonce/auth_tag column set); plaintext
+-- OAuth tokens, client secrets and upstream credentials never touch disk.
+DO $$
+DECLARE c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname FROM pg_constraint
+    WHERE contype = 'c' AND conrelid = 'gateway_sessions'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%auth_method%'
+  LOOP
+    EXECUTE format('ALTER TABLE gateway_sessions DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE gateway_sessions ADD CONSTRAINT gateway_sessions_auth_method_check
+  CHECK (auth_method IN ('api_token','oauth','external_oidc'));
+
+-- oidc-provider adapter storage (Session, Grant, AccessToken, RefreshToken,
+-- AuthorizationCode, Interaction, Client, ...). Payload is encrypted JSON;
+-- grant_id/uid/user_code are non-secret lookup indexes only.
+CREATE TABLE oidc_models (
+  model TEXT NOT NULL CHECK (char_length(model) BETWEEN 1 AND 64),
+  id TEXT NOT NULL CHECK (char_length(id) BETWEEN 1 AND 512),
+  grant_id TEXT CHECK (grant_id IS NULL OR char_length(grant_id) <= 512),
+  uid TEXT CHECK (uid IS NULL OR char_length(uid) <= 512),
+  user_code TEXT CHECK (user_code IS NULL OR char_length(user_code) <= 512),
+  key_id TEXT NOT NULL CHECK (char_length(key_id) BETWEEN 1 AND 64),
+  wrapped_key BYTEA NOT NULL,
+  wrapped_key_nonce BYTEA NOT NULL CHECK (octet_length(wrapped_key_nonce) = 12),
+  wrapped_key_tag BYTEA NOT NULL CHECK (octet_length(wrapped_key_tag) = 16),
+  ciphertext BYTEA NOT NULL,
+  nonce BYTEA NOT NULL CHECK (octet_length(nonce) = 12),
+  auth_tag BYTEA NOT NULL CHECK (octet_length(auth_tag) = 16),
+  expires_at TIMESTAMPTZ,
+  consumed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (model, id)
+);
+CREATE INDEX oidc_models_grant_idx ON oidc_models (grant_id) WHERE grant_id IS NOT NULL;
+CREATE INDEX oidc_models_uid_idx ON oidc_models (uid) WHERE uid IS NOT NULL;
+CREATE INDEX oidc_models_user_code_idx ON oidc_models (user_code) WHERE user_code IS NOT NULL;
+CREATE INDEX oidc_models_expiry_idx ON oidc_models (expires_at) WHERE expires_at IS NOT NULL;
+
+-- Embedded authorization-server state: signing keys and cookie secret,
+-- envelope-encrypted. Generated on first boot when not supplied by env.
+CREATE TABLE oauth_provider_state (
+  key TEXT PRIMARY KEY CHECK (char_length(key) BETWEEN 1 AND 64),
+  key_id TEXT NOT NULL CHECK (char_length(key_id) BETWEEN 1 AND 64),
+  wrapped_key BYTEA NOT NULL,
+  wrapped_key_nonce BYTEA NOT NULL CHECK (octet_length(wrapped_key_nonce) = 12),
+  wrapped_key_tag BYTEA NOT NULL CHECK (octet_length(wrapped_key_tag) = 16),
+  ciphertext BYTEA NOT NULL,
+  nonce BYTEA NOT NULL CHECK (octet_length(nonce) = 12),
+  auth_tag BYTEA NOT NULL CHECK (octet_length(auth_tag) = 16),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- External OIDC tenant/user mapping. An external subject has no gateway
+-- authority until an admin maps (issuer, subject) to a tenant membership.
+CREATE TABLE external_identities (
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  issuer TEXT NOT NULL CHECK (char_length(issuer) BETWEEN 1 AND 512),
+  subject TEXT NOT NULL CHECK (char_length(subject) BETWEEN 1 AND 512),
+  user_id UUID NOT NULL,
+  scopes JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(scopes) = 'array'),
+  server_restrictions JSONB CHECK (server_restrictions IS NULL OR jsonb_typeof(server_restrictions) = 'array'),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+  created_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, issuer, subject),
+  FOREIGN KEY (tenant_id, user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, created_by)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT
+);
+CREATE INDEX external_identities_issuer_subject_idx ON external_identities (issuer, subject, status);
+
+-- Local revocation denylist for external JWTs (stateless tokens cannot be
+-- un-issued; see docs/OAUTH.md revocation policy). Keyed by jti hash, or by
+-- whole-token hash when the IdP omits jti.
+CREATE TABLE oauth_revoked_tokens (
+  issuer TEXT NOT NULL CHECK (char_length(issuer) BETWEEN 1 AND 512),
+  token_hash TEXT NOT NULL CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  tenant_id UUID REFERENCES organizations(id) ON DELETE RESTRICT,
+  reason TEXT CHECK (reason IS NULL OR char_length(reason) <= 128),
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (issuer, token_hash)
+);
+
+-- Upstream credential vault. owner_type 'user' = that user's own upstream
+-- account; 'service' = an explicit organization service account created by
+-- an admin. There is no implicit shared credential in product mode.
+CREATE TABLE upstream_credentials (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  server_id TEXT NOT NULL CHECK (server_id ~ '^[A-Za-z0-9._-]{1,64}$'),
+  owner_type TEXT NOT NULL CHECK (owner_type IN ('user','service')),
+  owner_user_id UUID,
+  name TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
+  kind TEXT NOT NULL CHECK (kind IN ('oauth','static')),
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active','needs_reauth','revoked','disabled')),
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object'),
+  key_id TEXT CHECK (key_id IS NULL OR char_length(key_id) BETWEEN 1 AND 64),
+  wrapped_key BYTEA,
+  wrapped_key_nonce BYTEA CHECK (wrapped_key_nonce IS NULL OR octet_length(wrapped_key_nonce) = 12),
+  wrapped_key_tag BYTEA CHECK (wrapped_key_tag IS NULL OR octet_length(wrapped_key_tag) = 16),
+  ciphertext BYTEA,
+  nonce BYTEA CHECK (nonce IS NULL OR octet_length(nonce) = 12),
+  auth_tag BYTEA CHECK (auth_tag IS NULL OR octet_length(auth_tag) = 16),
+  created_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  revoked_at TIMESTAMPTZ,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, id),
+  FOREIGN KEY (tenant_id, owner_user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, created_by)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT,
+  CHECK ((owner_type = 'user') = (owner_user_id IS NOT NULL)),
+  CHECK ((status = 'revoked') = (revoked_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX upstream_credentials_user_active_idx ON upstream_credentials
+  (tenant_id, server_id, owner_user_id)
+  WHERE owner_type = 'user' AND status IN ('active','needs_reauth');
+CREATE UNIQUE INDEX upstream_credentials_service_active_idx ON upstream_credentials
+  (tenant_id, server_id)
+  WHERE owner_type = 'service' AND status IN ('active','needs_reauth');
+CREATE INDEX upstream_credentials_tenant_server_idx ON upstream_credentials (tenant_id, server_id, status);
+
+-- Persistent upstream OAuth authorization flows. State/nonce/browser
+-- binding are stored as hashes; the PKCE verifier is envelope-encrypted.
+CREATE TABLE upstream_oauth_flows (
+  id UUID NOT NULL,
+  tenant_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+  credential_id UUID NOT NULL,
+  user_id UUID NOT NULL,
+  state_hash TEXT NOT NULL UNIQUE CHECK (state_hash ~ '^[0-9a-f]{64}$'),
+  nonce_hash TEXT CHECK (nonce_hash IS NULL OR nonce_hash ~ '^[0-9a-f]{64}$'),
+  browser_binding_hash TEXT CHECK (browser_binding_hash IS NULL OR browser_binding_hash ~ '^[0-9a-f]{64}$'),
+  redirect_uri TEXT NOT NULL CHECK (char_length(redirect_uri) BETWEEN 1 AND 1024),
+  key_id TEXT NOT NULL CHECK (char_length(key_id) BETWEEN 1 AND 64),
+  wrapped_key BYTEA NOT NULL,
+  wrapped_key_nonce BYTEA NOT NULL CHECK (octet_length(wrapped_key_nonce) = 12),
+  wrapped_key_tag BYTEA NOT NULL CHECK (octet_length(wrapped_key_tag) = 16),
+  ciphertext BYTEA NOT NULL,
+  nonce BYTEA NOT NULL CHECK (octet_length(nonce) = 12),
+  auth_tag BYTEA NOT NULL CHECK (octet_length(auth_tag) = 16),
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, credential_id)
+    REFERENCES upstream_credentials(tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, user_id)
+    REFERENCES organization_memberships(tenant_id, user_id) ON DELETE RESTRICT
+);
+CREATE INDEX upstream_oauth_flows_expiry_idx ON upstream_oauth_flows (expires_at)
+  WHERE consumed_at IS NULL;
+`,
+  },
 ];
 for (const migration of MIGRATIONS) migration.checksum = sha256Hex(migration.sql.trim());
 const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

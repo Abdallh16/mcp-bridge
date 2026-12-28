@@ -15,7 +15,9 @@ try {
 async function main() {
   const config = configFromEnv();
   const foundation = await createFoundation(config.foundation);
-  const { server } = createGateway({ ...config, foundation });
+  const gateway = createGateway({ ...config, foundation });
+  await gateway.ready();
+  const { server } = gateway;
 
   server.listen(config.port, config.host, () => {
     const auth = foundation.mode === 'product' ? 'database API tokens enabled' : (config.token || config.users.length) ? 'Bearer token enabled' : 'WARNING: unauthenticated local mode';
