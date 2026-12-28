@@ -255,7 +255,7 @@ async function main() {
           const principal = await foundation.identity.authenticate(process.env.CI_TOKEN);
           const gatewaySession = await foundation.identity.createGatewaySession(principal,
             { protocolVersion: '2025-06-18' });
-          principal.gatewaySessionId = gatewaySession.session_id;
+          principal.gatewaySessionId = gatewaySession.session.id;
           const policyVersion = await currentPolicyVersion(foundation.database, principal.tenantId);
           const requested = await foundation.approvals.requestApproval(principal, {
             serverId: 'docs', serverOrigin: 'https://docs.example.com', toolName: 'delete_doc',
