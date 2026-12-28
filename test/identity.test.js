@@ -7,6 +7,7 @@ const { PGlite } = require('@electric-sql/pglite');
 const { migrate } = require('../src/foundation/migrations');
 const { AuditService } = require('../src/foundation/repositories');
 const { IdentityService } = require('../src/identity/service');
+const { ApprovalService } = require('../src/approvals/service');
 const { createGateway, configFromEnv } = require('../src/server');
 
 class PGliteDatabase {
@@ -24,10 +25,11 @@ class PGliteDatabase {
 async function setup() {
   const database = new PGliteDatabase(await PGlite.create());
   const applied = await migrate(database);
-  assert.deepEqual(applied.newlyApplied, [1, 2]);
+  assert.deepEqual(applied.newlyApplied, [1, 2, 3]);
   assert.deepEqual((await migrate(database)).newlyApplied, []);
   const audit = new AuditService(database, { signingKey: crypto.randomBytes(32) });
-  return { database, audit, identity: new IdentityService(database, audit) };
+  return { database, audit, identity: new IdentityService(database, audit),
+    approvals: new ApprovalService(database, audit) };
 }
 const rejectsCode = (promise, code) => assert.rejects(promise, (e) => e.code === code);
 
@@ -42,7 +44,7 @@ test('identity lifecycle: roles, tokens, revocation, rotation, cross-tenant and 
     assert.equal(owner.role, 'owner');
     assert.ok(owner.scopes.includes('admin:users'));
     assert.equal(owner.grants[0].server_id, '*');
-    await rejectsCode(identity.authenticate(boot.token.slice(0, -1) + 'A'), 'UNAUTHORIZED');
+    await rejectsCode(identity.authenticate(boot.token.slice(0, -1) + (boot.token.endsWith('A') ? 'B' : 'A')), 'UNAUTHORIZED');
     await rejectsCode(identity.authenticate('mb_' + '0'.repeat(32) + '_' + 'A'.repeat(43)), 'UNAUTHORIZED');
 
     // Second tenant for cross-tenant guessing.
@@ -191,7 +193,7 @@ function upstream(name) {
 }
 
 test('gateway product mode: DB token auth, grants, scopes, admin API, revocation and rotation gate', async () => {
-  const { database, audit, identity } = await setup();
+  const { database, audit, identity, approvals } = await setup();
   const docs = upstream('docs'); const crm = upstream('crm');
   const dp = await listen(docs); const cp = await listen(crm);
   let gateway;
@@ -214,7 +216,7 @@ test('gateway product mode: DB token auth, grants, scopes, admin API, revocation
     gateway = createGateway({ allowPrivateEndpoints: true,
       token: 'static-legacy-token-1234567890123456',
       users: [{ id: 'static', token: 'static-user-token-123456789012345678' }],
-      foundation: { mode: 'product', identity, audit, logger: { error() {} },
+      foundation: { mode: 'product', identity, approvals, audit, logger: { error() {} },
         readiness: async () => ({ ok: true, mode: 'product', database: 'ok' }) },
       servers: [{ id: 'docs', endpoint: `http://127.0.0.1:${dp}/mcp` },
         { id: 'crm', endpoint: `http://127.0.0.1:${cp}/mcp` }] });
@@ -237,9 +239,24 @@ test('gateway product mode: DB token auth, grants, scopes, admin API, revocation
     assert.equal(servers.find((s) => s.id === 'docs').allowed, true);
     assert.equal(servers.find((s) => s.id === 'crm').allowed, false);
     assert.equal((await call('search_tools', { server_id: 'crm', query: 'search' })).structuredContent.error_type, 'POLICY_DENIED');
+    // Unclassified tools require approval even when readOnlyHint claims read;
+    // an operator classification (bound to the catalog digest) unlocks reads.
+    const unclassified = await call('call_tool', { server_id: 'docs', tool_name: 'search_docs', arguments: {} });
+    assert.equal(unclassified.structuredContent.error_type, 'APPROVAL_REQUIRED');
+    const described = (await call('describe_tool', { server_id: 'docs', tool_name: 'search_docs' })).structuredContent;
+    assert.equal(described.classification, 'unknown');
+    const classified = await request(port, 'POST', '/api/v1/tool-classifications',
+      { server_id: 'docs', tool_name: 'search_docs', classification: 'read',
+        catalog_digest: described.catalog_digest, read_only_hint: true }, bearer(boot.token));
+    assert.equal(classified.status, 201, JSON.stringify(classified.body));
     assert.match((await call('call_tool', { server_id: 'docs', tool_name: 'search_docs', arguments: {} })).content[0].text, /docs:search_docs/);
-    assert.equal((await call('call_tool', { server_id: 'docs', tool_name: 'delete_doc', arguments: {} })).structuredContent.error_type, 'CONFIRMATION_REQUIRED');
-    assert.equal((await call('call_tool', { server_id: 'docs', tool_name: 'delete_doc', arguments: {}, confirm_write: true })).isError, false);
+    const approvalNeeded = await call('call_tool', { server_id: 'docs', tool_name: 'delete_doc', arguments: {} });
+    assert.equal(approvalNeeded.structuredContent.error_type, 'APPROVAL_REQUIRED');
+    assert.ok(approvalNeeded.structuredContent.approval_id);
+    // confirm_write is a deprecated no-op: it never self-approves.
+    const selfApproved = await call('call_tool', { server_id: 'docs', tool_name: 'delete_doc', arguments: {}, confirm_write: true });
+    assert.equal(selfApproved.structuredContent.error_type, 'APPROVAL_REQUIRED');
+    assert.equal(selfApproved.structuredContent.approval_id, approvalNeeded.structuredContent.approval_id);
 
     const nwInit = await rpc(port, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} }, bearer(noWriteToken.token));
     const nwh = { ...bearer(noWriteToken.token), 'mcp-session-id': nwInit.headers.get('mcp-session-id') };

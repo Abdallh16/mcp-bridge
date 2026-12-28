@@ -1,8 +1,9 @@
 'use strict';
 const crypto = require('node:crypto');
+const { bumpPolicyVersion } = require('../foundation/policy-version');
 
 const ROLES = ['owner', 'admin', 'member', 'readonly'];
-const SCOPES = ['mcp:read', 'mcp:call', 'mcp:write:request', 'admin:users', 'admin:tokens', 'admin:servers'];
+const SCOPES = ['mcp:read', 'mcp:call', 'mcp:write:request', 'admin:users', 'admin:tokens', 'admin:servers', 'admin:policies', 'approvals:decide'];
 const ADMIN_SCOPES = SCOPES.filter((s) => s.startsWith('admin:'));
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SERVER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -72,7 +73,10 @@ function publicToken(row) {
 function publicGrant(row) {
   return row && { tenant_id: row.tenant_id, server_id: row.server_id, subject_type: row.subject_type,
     subject_id: row.subject_id, allowed_tools: row.allowed_tools, denied_tools: row.denied_tools,
-    write_policy: row.write_policy, status: row.status, created_by: row.created_by,
+    write_policy: row.write_policy, unknown_tool_policy: row.unknown_tool_policy || 'require_approval',
+    required_approvers: row.required_approvers ?? null,
+    policy_version: row.policy_version === undefined ? undefined : Number(row.policy_version),
+    status: row.status, created_by: row.created_by,
     created_at: iso(row.created_at), updated_at: iso(row.updated_at) };
 }
 function publicSession(row) {
@@ -184,7 +188,7 @@ class IdentityService {
         scopes: [...SCOPES], serverRestrictions: null, expiresAt: this.tokenExpiry({ expiresInDays }, actor), createdBy: userId });
       const grant = (await tx.query(
         `INSERT INTO server_grants (tenant_id,server_id,subject_type,subject_id,write_policy,created_by)
-         VALUES ($1,'*','role','owner','confirm',$2) RETURNING *`, [orgId, userId])).rows[0];
+         VALUES ($1,'*','role','owner','require_approval',$2) RETURNING *`, [orgId, userId])).rows[0];
       await this.audit(tx, actor, orgId, 'identity.bootstrapped', 'organization', orgId,
         { owner_user_id: userId, token_id: token.record.id, grant_server_id: '*' });
       return { organization: publicOrganization(org), owner: publicUser(user),
@@ -224,7 +228,7 @@ class IdentityService {
       await tx.query(`INSERT INTO organization_memberships (tenant_id,user_id,role,invited_by) VALUES ($1,$2,'owner',$3)`,
         [org.id, owner.id, actor.system ? null : actor.userId]);
       await tx.query(`INSERT INTO server_grants (tenant_id,server_id,subject_type,subject_id,write_policy,created_by)
-        VALUES ($1,'*','role','owner','confirm',$2)`, [org.id, owner.id]);
+        VALUES ($1,'*','role','owner','require_approval',$2)`, [org.id, owner.id]);
       let token = null;
       if (issueToken) token = await this.insertToken(tx, { tenantId: org.id, userId: owner.id, name: 'organization owner',
         scopes: [...SCOPES], serverRestrictions: null, expiresAt: this.tokenExpiry({ expiresInDays }, { system: true }), createdBy: owner.id });
@@ -493,9 +497,9 @@ class IdentityService {
       email: row.email, displayName: row.display_name, role: row.role, scopes,
       tokenId: row.id, tokenPrefix: row.token_prefix, serverRestrictions: row.server_restrictions,
       mustRotate: Boolean(row.force_rotation), grants,
-      policy: { readOnly: row.role === 'readonly', writePolicy: row.role === 'readonly' ? 'deny' : 'confirm',
+      policy: { readOnly: row.role === 'readonly', writePolicy: row.role === 'readonly' ? 'deny' : 'require_approval',
         allowServers: undefined, denyServers: [], allowTools: undefined, denyTools: [],
-        allowDynamicServers: ['owner', 'admin'].includes(row.role) && scopes.includes('admin:servers') },
+        allowDynamicServers: ['owner', 'admin'].includes(row.role) && scopes.includes('admin:servers'), writePolicyExplicit: true },
     };
   }
 
@@ -546,13 +550,17 @@ class IdentityService {
       'SELECT * FROM server_grants WHERE tenant_id=$1 ORDER BY server_id, subject_type, subject_id', [actor.tenantId]);
     return rows.map(publicGrant);
   }
-  async setGrant(actor, { serverId, subjectType, subjectId, allowedTools, deniedTools = [], writePolicy = 'confirm', status = 'active' } = {}) {
+  async setGrant(actor, { serverId, subjectType, subjectId, allowedTools, deniedTools = [], writePolicy = 'require_approval', unknownToolPolicy = 'require_approval', requiredApprovers, status = 'active' } = {}) {
     this.assertAdmin(actor, 'admin:servers');
     if (serverId !== '*' && !SERVER_ID_RE.test(serverId || '')) fail('INVALID_ARGUMENTS', 'serverId is invalid.');
     if (!['user', 'role'].includes(subjectType)) fail('INVALID_ARGUMENTS', 'subjectType must be user or role.');
     if (subjectType === 'role') cleanRole(subjectId);
     if (subjectType === 'user' && !UUID_RE.test(subjectId || '')) fail('INVALID_ARGUMENTS', 'subjectId must be a user id.');
-    if (!['allow', 'confirm', 'deny'].includes(writePolicy)) fail('INVALID_ARGUMENTS', 'writePolicy is invalid.');
+    if (writePolicy === 'confirm') writePolicy = 'require_approval'; // legacy alias, never self-approval
+    if (!['allow', 'require_approval', 'deny'].includes(writePolicy)) fail('INVALID_ARGUMENTS', 'writePolicy is invalid.');
+    if (!['require_approval', 'deny'].includes(unknownToolPolicy)) fail('INVALID_ARGUMENTS', 'unknownToolPolicy is invalid.');
+    const approvers = requiredApprovers === undefined || requiredApprovers === null ? null : Number(requiredApprovers);
+    if (approvers !== null && ![1, 2].includes(approvers)) fail('INVALID_ARGUMENTS', 'requiredApprovers must be 1 or 2.');
     if (!['active', 'disabled'].includes(status)) fail('INVALID_ARGUMENTS', 'status is invalid.');
     const allowed = cleanStringList(allowedTools, 'allowedTools');
     const denied = cleanStringList(deniedTools, 'deniedTools', { allowNull: false });
@@ -561,17 +569,22 @@ class IdentityService {
         fail('NOT_FOUND', 'User not found.', 404);
       }
       const { rows } = await tx.query(
-        `INSERT INTO server_grants (tenant_id,server_id,subject_type,subject_id,allowed_tools,denied_tools,write_policy,status,created_by)
-         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9)
+        `INSERT INTO server_grants (tenant_id,server_id,subject_type,subject_id,allowed_tools,denied_tools,write_policy,unknown_tool_policy,required_approvers,status,created_by)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11)
          ON CONFLICT (tenant_id,server_id,subject_type,subject_id) DO UPDATE SET
            allowed_tools=EXCLUDED.allowed_tools, denied_tools=EXCLUDED.denied_tools,
-           write_policy=EXCLUDED.write_policy, status=EXCLUDED.status, updated_at=now()
+           write_policy=EXCLUDED.write_policy, unknown_tool_policy=EXCLUDED.unknown_tool_policy,
+           required_approvers=EXCLUDED.required_approvers,
+           policy_version=server_grants.policy_version + 1,
+           status=EXCLUDED.status, updated_at=now()
          RETURNING *`,
         [actor.tenantId, serverId, subjectType, subjectId, allowed === null ? null : JSON.stringify(allowed),
-          JSON.stringify(denied), writePolicy, status, actor.system ? null : actor.userId]);
+          JSON.stringify(denied), writePolicy, unknownToolPolicy, approvers, status, actor.system ? null : actor.userId]);
+      const version = await bumpPolicyVersion(tx, actor.tenantId);
       await this.audit(tx, actor, actor.tenantId, 'server_grant.updated', 'server_grant', `${serverId}:${subjectType}:${subjectId}`,
-        { allowed_tools: allowed, denied_tools: denied, write_policy: writePolicy, status });
-      return { grant: publicGrant(rows[0]) };
+        { allowed_tools: allowed, denied_tools: denied, write_policy: writePolicy,
+          unknown_tool_policy: unknownToolPolicy, required_approvers: approvers, status, policy_version: version });
+      return { grant: publicGrant(rows[0]), policy_version: version };
     });
   }
   async deleteGrant(actor, { serverId, subjectType, subjectId } = {}) {
@@ -581,8 +594,9 @@ class IdentityService {
         'DELETE FROM server_grants WHERE tenant_id=$1 AND server_id=$2 AND subject_type=$3 AND subject_id=$4',
         [actor.tenantId, serverId, subjectType, subjectId]);
       if (!result.rowCount) fail('NOT_FOUND', 'Grant not found.', 404);
-      await this.audit(tx, actor, actor.tenantId, 'server_grant.deleted', 'server_grant', `${serverId}:${subjectType}:${subjectId}`, {});
-      return { deleted: true };
+      const version = await bumpPolicyVersion(tx, actor.tenantId);
+      await this.audit(tx, actor, actor.tenantId, 'server_grant.deleted', 'server_grant', `${serverId}:${subjectType}:${subjectId}`, { policy_version: version });
+      return { deleted: true, policy_version: version };
     });
   }
 
@@ -623,8 +637,12 @@ class IdentityService {
           ? cleanStringList(policy.allowTools ?? policy.allow_tools, 'allowTools') : null;
         const deniedTools = Array.isArray(policy.denyTools ?? policy.deny_tools)
           ? cleanStringList(policy.denyTools ?? policy.deny_tools, 'denyTools', { allowNull: false }) : [];
-        const writePolicy = ['allow', 'confirm', 'deny'].includes(policy.writePolicy ?? policy.write_policy)
-          ? (policy.writePolicy ?? policy.write_policy) : 'confirm';
+        const rawWritePolicy = policy.writePolicy ?? policy.write_policy;
+        const writePolicy = rawWritePolicy === 'confirm' ? 'require_approval'
+          : ['allow', 'require_approval', 'deny'].includes(rawWritePolicy) ? rawWritePolicy : 'require_approval';
+        if (rawWritePolicy === 'allow') {
+          warnings.push(`legacy user ${legacy.id}: writePolicy allow imported; it now allows only operator-classified write tools, unknown/destructive still require approval`);
+        }
         for (const serverId of allowServers || ['*']) {
           await tx.query(`INSERT INTO server_grants (tenant_id,server_id,subject_type,subject_id,allowed_tools,denied_tools,write_policy)
             VALUES ($1,$2,'user',$3,$4::jsonb,$5::jsonb,$6)`,

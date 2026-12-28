@@ -86,7 +86,7 @@ function createMockMcp({ sse = false, requireApiKey = false } = {}) {
 }
 
 async function withGateway(config, fn) {
-  const { server } = createGateway({ allowPrivateEndpoints: true, ...config });
+  const { server } = createGateway({ allowPrivateEndpoints: true, policy: { writePolicy: 'allow' }, ...config });
   const port = await listen(server);
   try {
     return await fn(port);

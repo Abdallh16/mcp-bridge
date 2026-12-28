@@ -9,9 +9,10 @@ credentials move to PostgreSQL in later stages), but who may use them is now
 decided by organization membership, token scopes/restrictions and server
 grants.
 
-This is not yet gateway OAuth/OIDC, not the approval workflow, and not a
-complete multi-tenancy hardening claim. `confirm_write` and upstream
-`readOnlyHint` behavior are unchanged until the approval/classification stage.
+This is not yet gateway OAuth/OIDC and not a complete multi-tenancy
+hardening claim. Tool classification and the approval workflow landed in
+Stage 3 (see [`APPROVALS.md`](APPROVALS.md)): `confirm_write` is a
+deprecated no-op and `readOnlyHint` is only a hint in product mode.
 
 ## Model
 
@@ -38,7 +39,8 @@ Migration 2 adds:
 - `server_grants`: `(tenant_id, server_id, subject_type, subject_id)` where the
   subject is a user id or a role and `server_id` may be `*`.
   `allowed_tools`/`denied_tools` are glob lists (`null` allowed = all tools),
-  plus a grant `write_policy`. The most specific grant wins:
+  plus grant policy fields (`write_policy`, `unknown_tool_policy`,
+`required_approvers`, `policy_version`; see [`APPROVALS.md`](APPROVALS.md)). The most specific grant wins:
   exact user > exact role > wildcard user > wildcard role. No grant means no
   access to that configured server in product mode (deny by default).
   Dynamic servers remain an owner/admin capability (`admin:servers` scope).
@@ -53,7 +55,8 @@ scopes/restrictions and either revokes the old token immediately
 overlap window (default 24h, maximum 7 days).
 
 Scopes: `mcp:read`, `mcp:call`, `mcp:write:request`, `admin:users`,
-`admin:tokens`, `admin:servers`. Enforcement is layered: role, token scope,
+`admin:tokens`, `admin:servers`, `admin:policies`, `approvals:decide`
+(the last two arrived with Stage 3; existing tokens do not gain them). Enforcement is layered: role, token scope,
 token server restrictions, server grant, then the existing server/tool
 policy. Read-only role can never hold call/write/admin scopes; members cannot
 hold admin scopes; nobody can mint a token with scopes beyond their own;
@@ -147,8 +150,8 @@ mode if you still need them.
 ## Limits of this stage
 
 - No gateway OAuth 2.1/OIDC, invitations, passwords, or MFA.
-- No approval workflow: write tools still use `confirm_write` + annotations
-  until Stage 3; do not market this as production-ready multi-tenancy.
+- Approval workflow: see [`APPROVALS.md`](APPROVALS.md). Do not market
+  this as production-ready multi-tenancy.
 - Server definitions, upstream credentials/OAuth tokens, catalogs and dynamic
   servers are still process/config state, shared definitions copied per
   principal; tenant-owned server/credential storage is a later stage.

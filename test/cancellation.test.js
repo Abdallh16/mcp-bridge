@@ -32,7 +32,7 @@ async function rpc(port, method, params = {}) {
   return { status: response.status, body, text };
 }
 async function withGateway(config, fn) {
-  const gateway = createGateway({ allowPrivateEndpoints: true, ...config });
+  const gateway = createGateway({ allowPrivateEndpoints: true, policy: { writePolicy: 'allow' }, ...config });
   const port = await listen(gateway.server);
   try {
     return await fn(port, gateway);

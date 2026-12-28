@@ -2,8 +2,8 @@
 
 This stage adds the durable foundation for product mode. Identity/
 organizations/roles/API tokens landed in the next stage (see
-[`IDENTITY.md`](IDENTITY.md)); approval workflow, gateway OAuth/OIDC, quotas
-and horizontal scaling are later stages.
+[`IDENTITY.md`](IDENTITY.md)); gateway OAuth/OIDC, quotas
+and horizontal scaling are later stages (approvals landed in Stage 3).
 
 ## Modes
 
@@ -140,8 +140,8 @@ TLS, failover or backup behavior.
 
 - Configured servers/catalogs/upstream OAuth tokens are not yet migrated into
   PostgreSQL (identity, tokens, gateway sessions and grants are).
-- `confirm_write` and upstream `readOnlyHint` behavior are unchanged until the
-  approval/classification stage; do not market this stage as production-ready
+- Tool classification and approvals landed in Stage 3 (see
+  [`APPROVALS.md`](APPROVALS.md)); do not market this as production-ready
   multi-tenant software.
 - Audit writes for upstream telemetry are asynchronous from the request path;
   security-critical transactional audit arrives with identity/approval stages.
