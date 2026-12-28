@@ -1,4 +1,4 @@
-# Admin API (Stage 7)
+# Admin API (Stages 7–8)
 
 Versioned, tenant-scoped control plane at `/api/v1`. The machine-readable
 contract is served (authenticated) at `GET /api/v1/openapi.json`
@@ -96,3 +96,15 @@ compatibility — new automation should not omit it on shared resources.
 are stable machine-readable codes (`FORBIDDEN`, `NOT_FOUND`,
 `QUOTA_EXCEEDED`, `PRECONDITION_FAILED`, …); messages are for humans and
 may change.
+
+## Tenant data export (Stage 8)
+
+`GET /api/v1/data-export` returns the full tenant data export
+(subject-access style: users, token metadata without hashes, grants,
+classifications, approvals, executions, credential metadata, external
+identities, quotas/egress; never secrets or ciphertext). Tenant-admin
+role plus an `admin:` scope is required, and every export is audited.
+This is distinct from `GET /api/v1/export`, the restorable
+configuration bundle. Retention purge and tenant deletion are
+operator CLI actions only (`mcp-bridge data …`); see
+`docs/DATA_LIFECYCLE.md`.

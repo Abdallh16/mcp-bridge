@@ -11,6 +11,7 @@ const { OAuthStore } = require('../oauth/store');
 const { UpstreamCredentialVault } = require('../oauth/vault');
 const { TenancyService, quotasFromEnv } = require('../tenancy/service');
 const { egressFromEnv } = require('../tenancy/egress');
+const { LifecycleService } = require('../lifecycle/service');
 
 function foundationConfigFromEnv(env = process.env) {
   const mode = (env.MCP_BRIDGE_MODE || (env.DATABASE_URL ? 'product' : 'legacy')).toLowerCase();
@@ -39,7 +40,7 @@ function foundationConfigFromEnv(env = process.env) {
 async function createFoundation(config, { database = null, logger = createLogger() } = {}) {
   if (!config || config.mode === 'legacy') {
     return { mode: 'legacy', database: null, repository: null, audit: null, identity: null, approvals: null,
-      oauthStore: null, vault: null, oauth: normalizeOAuthConfig({ mode: 'off' }), logger,
+      oauthStore: null, vault: null, lifecycle: null, oauth: normalizeOAuthConfig({ mode: 'off' }), logger,
       tenancy: new TenancyService(null, null, { quotas: config.quotas || {},
         egress: config.egress || {}, allowPrivate: Boolean(config.allowPrivateEndpoints) }),
       async readiness() { return { ok: true, mode: 'legacy', database: 'not_configured' }; },
@@ -65,6 +66,7 @@ async function createFoundation(config, { database = null, logger = createLogger
     const tenancy = new TenancyService(db, audit, { quotas: config.quotas || {},
       egress: config.egress || {}, allowPrivate: Boolean(config.allowPrivateEndpoints) });
     return { mode: 'product', database: db, repository, audit, identity, approvals, cipher, oauth, oauthStore, vault, tenancy, logger,
+      lifecycle: new LifecycleService(db, audit, { oauthStore }),
       async readiness() {
         try { const result = await db.health(); return { ok: result.ok, mode: 'product', database: result.ok ? 'ok' : 'schema_mismatch', schema_version: result.schemaVersion }; }
         catch { return { ok: false, mode: 'product', database: 'unavailable' }; }

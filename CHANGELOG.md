@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.8.0-security.1 — Stage 8: security release gate
+
+- Strict trust-boundary parsers with deterministic fuzz/abuse coverage
+  (`test/security-gate.test.js`): duplicate-JSON-key rejection for
+  client bodies/config/upstream messages, spec-rule SSE parser,
+  anti-smuggling proxy HTTP response parser (duplicate framing, CL+TE,
+  obs-fold, bare LF, trailer rules, in-parser body cap, backpressure),
+  IPv6 zone-ID and port-0 egress fixes, OAuth metadata hygiene
+  (fragment/control-character rejection, all endpoint fields
+  origin-pinned, capability type checks, exact-origin approvals),
+  external-OIDC claim validation, form-body deadline/duplicate rules,
+  JSON-RPC id shape validation.
+- Data lifecycle (`src/lifecycle/service.js`, `mcp-bridge data …`,
+  `GET /api/v1/data-export`): retention purge with audit-window floors
+  (audit events never purged), full tenant data export without
+  secrets/hashes, operator tenant deletion with scrubbed tombstone,
+  shared-user preservation and audit-chain integrity.
+- Release gate tooling: `npm run security-scan` (lockfile
+  dependency/license/integrity scan + repository secret scan, offline)
+  and `npm run sbom` (deterministic CycloneDX 1.5). `npm audit` still
+  cannot run where the registry audit endpoint is policy-denied; see
+  `docs/RELEASE_READINESS.md`.
+- Docs: `docs/SECURITY.md` (threat-model update + residual risks),
+  `docs/INCIDENT_RUNBOOK.md`, `docs/DATA_LIFECYCLE.md`,
+  `docs/RELEASE_READINESS.md` (explicit claim boundary).
+- Drills in tests: restore, key rotation, revocation, audit tamper,
+  upgrade idempotence, DB outage fail-closed, retention purge, tenant
+  deletion. MIT unchanged; nothing published to Agensi or npm.
+
 ## 2.7.0-dx.1 — Stage 7: CLI/Admin API/DX + compatibility
 
 - Admin API contract: OpenAPI 3.1 at `GET /api/v1/openapi.json`,

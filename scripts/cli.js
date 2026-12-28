@@ -49,6 +49,12 @@ Transfer and backup:
   restore --org SLUG --in DIR [--dry-run]       Restore a logical backup (import + audit verify)
   restore --physical --file FILE --yes          pg_restore/psql guidance/execution (destructive)
 
+Data lifecycle (operator only; audit events are never purged):
+  data export --org SLUG --out FILE             Full tenant data export (no secrets/hashes)
+  data purge [--org SLUG] [--yes]               Retention purge (dry-run counts without --yes)
+  data delete-tenant --org SLUG [--confirm-slug SLUG --yes]
+                                                Delete tenant data, scrub tombstone (dry-run default)
+
 Run "mcp-bridge admin-help" for the full delegated admin command list.`;
 
 function parseFlags(argv) {
@@ -387,7 +393,9 @@ async function withServices(callback) {
     const vault = new UpstreamCredentialVault(oauthStore, { publicUrl: config.oauth?.publicUrl });
     const tenancy = new TenancyService(database, audit, { quotas: config.quotas || {},
       egress: config.egress || {}, allowPrivate: Boolean(config.allowPrivateEndpoints) });
-    return await callback({ config, database, audit, identity, approvals, oauthStore, vault, tenancy });
+    const { LifecycleService } = require('../src/lifecycle/service');
+    const lifecycle = new LifecycleService(database, audit, { oauthStore });
+    return await callback({ config, database, audit, identity, approvals, oauthStore, vault, tenancy, lifecycle });
   } finally { await database.close().catch(() => {}); }
 }
 async function tenantActor(identity, slug) {
@@ -576,6 +584,37 @@ async function main() {
       '--catalog-digest', tool.catalog_digest,
       ...(flags.notes ? ['--notes', flags.notes] : [])]);
     return;
+  }
+  if (command === 'data') {
+    if (!['export', 'purge', 'delete-tenant'].includes(subcommand)) {
+      fail('data requires: data export|purge|delete-tenant ...');
+    }
+    return withServices(async (services) => {
+      const operator = { system: true };
+      if (subcommand === 'export') {
+        if (!flags.org) fail('data export requires --org SLUG.');
+        const actor = await tenantActor(services.identity, flags.org);
+        const bundle = await services.lifecycle.exportTenantData(operator, actor.tenantId);
+        if (flags.out) {
+          fs.writeFileSync(flags.out, JSON.stringify(bundle, null, 2) + '\n', { mode: 0o600 });
+          print({ exported: flags.out, format: bundle.format, secrets_included: false,
+            users: bundle.users.length, approvals: bundle.approvals.length,
+            executions: bundle.executions.length });
+        } else print(bundle);
+        return;
+      }
+      if (subcommand === 'purge') {
+        const tenantId = flags.org
+          ? (await tenantActor(services.identity, flags.org)).tenantId : null;
+        print(await services.lifecycle.purgeExpired(operator,
+          { tenantId, dryRun: !flags.yes }));
+        return;
+      }
+      if (!flags.org) fail('data delete-tenant requires --org SLUG.');
+      const actor = await tenantActor(services.identity, flags.org);
+      print(await services.lifecycle.deleteTenant(operator, actor.tenantId,
+        { confirmSlug: flags.confirm_slug, dryRun: !flags.yes }));
+    });
   }
   if (command === 'export') return cmdExport(flags);
   if (command === 'import') return cmdImport(flags);

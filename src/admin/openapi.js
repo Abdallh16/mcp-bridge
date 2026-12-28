@@ -199,6 +199,9 @@ function buildOpenApi({ gatewayVersion = null } = {}) {
     '/api/v1/export': {
       get: op('Export tenant configuration bundle (never contains secrets)'),
     },
+    '/api/v1/data-export': {
+      get: op('Export full tenant data (metadata only; never secrets or hashes; tenant admin)'),
+    },
     '/api/v1/import': {
       post: op('Import a configuration bundle into this tenant (?dry_run=1 validates and plans only)',
         { parameters: [idempotencyParam,

@@ -21,10 +21,23 @@ function iso(value) { return value ? new Date(value).toISOString() : null; }
 const SERVER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function assertHttpsUrl(value, label, { allowPrivate = false } = {}) {
+function assertHttpsUrl(value, label, { allowPrivate = false, allowQuery = true } = {}) {
+  // Raw-string hygiene first: the WHATWG URL parser silently strips
+  // tabs/newlines and trims spaces, so "https://issuer/token\t@evil"
+  // would parse to a different URL than the string an operator or a
+  // metadata document appears to declare. Reject, never normalize away.
+  if (typeof value !== 'string' || !value || value.length > 2048 ||
+      /[\s\u0000-\u001f\u007f]/.test(value)) {
+    fail('INVALID_ARGUMENTS', `${label} is invalid.`);
+  }
   let url;
-  try { url = new URL(String(value)); } catch { fail('INVALID_ARGUMENTS', `${label} is invalid.`); }
+  try { url = new URL(value); } catch { fail('INVALID_ARGUMENTS', `${label} is invalid.`); }
   if (url.username || url.password) fail('INVALID_ARGUMENTS', `${label} must not contain credentials.`);
+  if (url.hash) fail('INVALID_ARGUMENTS', `${label} must not contain a fragment.`);
+  if (!allowQuery && url.search) fail('INVALID_ARGUMENTS', `${label} must not contain a query.`);
+  if (url.port && (Number(url.port) < 1 || Number(url.port) > 65535)) {
+    fail('INVALID_ARGUMENTS', `${label} port is invalid.`);
+  }
   if (url.protocol !== 'https:' &&
       !(allowPrivate && (url.protocol === 'http:')) &&
       !(url.protocol === 'http:' && isLoopback(url.hostname))) {
@@ -32,9 +45,30 @@ function assertHttpsUrl(value, label, { allowPrivate = false } = {}) {
   }
   return url;
 }
+function stringArrayField(metadata, field) {
+  const value = metadata[field];
+  if (value === undefined) return null;
+  if (!Array.isArray(value) || value.length > 100 ||
+      value.some((entry) => typeof entry !== 'string' || !entry || entry.length > 256)) {
+    fail('AUTH_REQUIRED', `Upstream OAuth metadata ${field} is malformed.`, 502);
+  }
+  return value;
+}
 // Pure metadata validation, exported for tests. Returns the endpoint set.
+// Every endpoint the client library might use is origin-pinned, not just
+// the token endpoint: registration/PAR/introspection/end-session/device
+// endpoints in a hostile discovery document must not become a side door
+// to an unapproved origin if a future flow enables them.
+const METADATA_ENDPOINT_FIELDS = [
+  ['authorization_endpoint', false], ['token_endpoint', true],
+  ['revocation_endpoint', false], ['jwks_uri', false],
+  ['userinfo_endpoint', false], ['registration_endpoint', false],
+  ['pushed_authorization_request_endpoint', false],
+  ['introspection_endpoint', false], ['end_session_endpoint', false],
+  ['device_authorization_endpoint', false],
+];
 function validateUpstreamMetadata(metadata, credentialMeta, { allowPrivate = false } = {}) {
-  if (!metadata || typeof metadata !== 'object') {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
     fail('AUTH_REQUIRED', 'Upstream OAuth metadata discovery failed.', 502);
   }
   const issuer = credentialMeta.issuer;
@@ -43,11 +77,14 @@ function validateUpstreamMetadata(metadata, credentialMeta, { allowPrivate = fal
   }
   const effectiveIssuer = issuer || metadata.issuer;
   if (!effectiveIssuer) fail('AUTH_REQUIRED', 'Upstream OAuth metadata has no issuer.', 502);
-  const issuerOrigin = assertHttpsUrl(effectiveIssuer, 'issuer', { allowPrivate }).origin;
+  // Issuers carry no query/fragment (OIDC Discovery); endpoints are
+  // returned in normalized form, never as the raw metadata string.
+  const issuerUrl = assertHttpsUrl(effectiveIssuer, 'issuer',
+    { allowPrivate, allowQuery: false });
+  const issuerOrigin = issuerUrl.origin;
   const approvedOrigins = new Set(credentialMeta.approved_endpoint_origins || []);
   const endpoints = {};
-  for (const [field, required] of [['authorization_endpoint', false], ['token_endpoint', true],
-    ['revocation_endpoint', false], ['jwks_uri', false], ['userinfo_endpoint', false]]) {
+  for (const [field, required] of METADATA_ENDPOINT_FIELDS) {
     const value = metadata[field] || credentialMeta[field];
     if (!value) {
       if (required) fail('AUTH_REQUIRED', `Upstream OAuth metadata is missing ${field}.`, 502);
@@ -58,12 +95,24 @@ function validateUpstreamMetadata(metadata, credentialMeta, { allowPrivate = fal
       fail('AUTH_REQUIRED',
         `Upstream OAuth ${field} is cross-origin (${url.origin}); an admin must approve that exact origin on the credential.`, 502);
     }
-    endpoints[field] = String(value);
+    endpoints[field] = url.toString();
   }
-  if (metadata.code_challenge_methods_supported &&
-      !metadata.code_challenge_methods_supported.includes('S256')) {
+  const pkce = stringArrayField(metadata, 'code_challenge_methods_supported');
+  if (pkce && !pkce.includes('S256')) {
     fail('AUTH_REQUIRED', 'Upstream authorization server does not support PKCE S256.', 502);
   }
+  const responseTypes = stringArrayField(metadata, 'response_types_supported');
+  if (responseTypes && endpoints.authorization_endpoint &&
+      !responseTypes.includes('code')) {
+    fail('AUTH_REQUIRED', 'Upstream authorization server does not support the code response type.', 502);
+  }
+  const grantTypes = stringArrayField(metadata, 'grant_types_supported');
+  if (grantTypes && endpoints.authorization_endpoint &&
+      !grantTypes.includes('authorization_code')) {
+    fail('AUTH_REQUIRED', 'Upstream authorization server does not support authorization_code.', 502);
+  }
+  stringArrayField(metadata, 'token_endpoint_auth_methods_supported');
+  stringArrayField(metadata, 'scopes_supported');
   return { issuer: effectiveIssuer, ...endpoints,
     authorization_response_iss_parameter_supported:
       Boolean(metadata.authorization_response_iss_parameter_supported) };
@@ -82,17 +131,20 @@ function publicCredential(row) {
 }
 function cleanMetadata(input = {}, { allowPrivate = false } = {}) {
   const meta = {};
-  if (input.issuer) meta.issuer = String(assertHttpsUrl(input.issuer, 'issuer', { allowPrivate })).replace(/\/$/, '');
+  if (input.issuer) meta.issuer = String(assertHttpsUrl(input.issuer, 'issuer', { allowPrivate, allowQuery: false })).replace(/\/$/, '');
   for (const field of ['authorization_endpoint', 'token_endpoint', 'revocation_endpoint', 'jwks_uri']) {
     if (input[field]) meta[field] = String(assertHttpsUrl(input[field], field, { allowPrivate }));
   }
   if (input.client_id) {
-    if (String(input.client_id).length > 512) fail('INVALID_ARGUMENTS', 'client_id is too long.');
+    if (String(input.client_id).length > 512 ||
+        /[\u0000-\u001f\u007f]/.test(String(input.client_id))) {
+      fail('INVALID_ARGUMENTS', 'client_id is invalid.');
+    }
     meta.client_id = String(input.client_id);
   }
   if (input.scopes !== undefined) {
     const scopes = Array.isArray(input.scopes) ? input.scopes : String(input.scopes).split(/\s+/).filter(Boolean);
-    if (scopes.length > 50 || scopes.some((s) => typeof s !== 'string' || !s || s.length > 128)) {
+    if (scopes.length > 50 || scopes.some((s) => typeof s !== 'string' || !/^[\x21\x23-\x5b\x5d-\x7e]{1,128}$/.test(s))) {
       fail('INVALID_ARGUMENTS', 'scopes are invalid.');
     }
     meta.scopes = [...new Set(scopes)];
@@ -109,8 +161,16 @@ function cleanMetadata(input = {}, { allowPrivate = false } = {}) {
     if (!Array.isArray(input.approved_endpoint_origins) || input.approved_endpoint_origins.length > 10) {
       fail('INVALID_ARGUMENTS', 'approved_endpoint_origins must be an array of at most 10 origins.');
     }
-    meta.approved_endpoint_origins = input.approved_endpoint_origins.map((origin) =>
-      assertHttpsUrl(origin, 'approved_endpoint_origin', { allowPrivate }).origin);
+    meta.approved_endpoint_origins = input.approved_endpoint_origins.map((origin) => {
+      const url = assertHttpsUrl(origin, 'approved_endpoint_origin',
+        { allowPrivate, allowQuery: false });
+      // Exact origins only: a path here would be silently discarded,
+      // approving more than the operator wrote.
+      if (url.pathname && url.pathname !== '/') {
+        fail('INVALID_ARGUMENTS', 'approved_endpoint_origin must be an exact origin without a path.');
+      }
+      return url.origin;
+    });
   }
   if (input.token_endpoint_auth_method) {
     if (!['client_secret_basic', 'client_secret_post', 'none'].includes(input.token_endpoint_auth_method)) {

@@ -60,6 +60,14 @@ async function routeAdminApi(identity, approvals, principal, method, pathname, b
     return { status: 200, body: bundle,
       headers: { 'content-disposition': 'attachment; filename="mcp-bridge-export.json"' } };
   }
+  if (resource === 'data-export' && method === 'GET' && !id) {
+    if (!oauth?.lifecycle) {
+      throw new IdentityError('NOT_FOUND', 'Data export is available in product mode only.', 404);
+    }
+    const bundle = await oauth.lifecycle.exportTenantData(principal, principal.tenantId);
+    return { status: 200, body: bundle,
+      headers: { 'content-disposition': 'attachment; filename="mcp-bridge-tenant-data.json"' } };
+  }
   if (resource === 'import' && method === 'POST' && !id) {
     const dryRun = ['1', 'true'].includes(String(query.get('dry_run') || body.dry_run || ''));
     const bundle = body.bundle && typeof body.bundle === 'object' ? body.bundle : body;
