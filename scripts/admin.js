@@ -11,6 +11,10 @@ const { migrate } = require('../src/foundation/migrations');
 const { AuditService } = require('../src/foundation/repositories');
 const { IdentityService } = require('../src/identity/service');
 const { ApprovalService } = require('../src/approvals/service');
+const { SecretCipher } = require('../src/foundation/secrets');
+const { OAuthStore } = require('../src/oauth/store');
+const { UpstreamCredentialVault } = require('../src/oauth/vault');
+const { EmbeddedAuthorizationServer } = require('../src/oauth/embedded');
 
 function parseArgs(argv) {
   const [command, subcommand, ...rest] = argv;
@@ -49,7 +53,18 @@ const usage = `Usage:
   node scripts/admin.js approval decide --org acme --approval-id UUID --user-id UUID --decision approve|deny [--reason text]
   node scripts/admin.js approval cancel --org acme --approval-id UUID
   node scripts/admin.js execution list --org acme
-  node scripts/admin.js import-legacy --file mcp-bridge.config.json --slug acme --name "Acme" [--owner-id alice] [--expires-days 30]`;
+  node scripts/admin.js import-legacy --file mcp-bridge.config.json --slug acme --name "Acme" [--owner-id alice] [--expires-days 30]
+  node scripts/admin.js oauth-client create --org acme --name "Chat" --redirect-uris https://client.example.com/cb [--client-id id] [--scopes openid,offline_access,mcp:read,mcp:call] [--auth-method none|client_secret_basic]
+  node scripts/admin.js oauth-client list --org acme
+  node scripts/admin.js oauth-client delete --org acme --client-id id
+  node scripts/admin.js oauth rotate-signing-key
+  node scripts/admin.js external-identity map --org acme --issuer https://idp.example.com --subject sub --user-id UUID [--scopes mcp:read,mcp:call]
+  node scripts/admin.js external-identity list --org acme
+  node scripts/admin.js external-identity delete --org acme --issuer https://idp.example.com --subject sub
+  node scripts/admin.js external-token revoke --org acme --issuer https://idp.example.com --jti JTI
+  node scripts/admin.js credential create-service --org acme --server docs --issuer https://as.example.com --client-id id [--client-secret-env ENV] [--grant-type client_credentials] [--scopes docs.read]
+  node scripts/admin.js credential list --org acme
+  node scripts/admin.js credential revoke --org acme --credential-id UUID`;
 
 async function main() {
   const { command, subcommand, flags } = parseArgs(process.argv.slice(2));
@@ -61,6 +76,9 @@ async function main() {
     const audit = new AuditService(database, { signingKey: config.keyring.keys.get(config.keyring.activeKeyId) });
     const identity = new IdentityService(database, audit);
     const approvals = new ApprovalService(database, audit, { approvalTtlMs: config.approvalTtlMs });
+    const cipher = new SecretCipher(config.keyring);
+    const oauthStore = new OAuthStore(database, cipher, audit, identity);
+    const vault = new UpstreamCredentialVault(oauthStore, { publicUrl: config.oauth?.publicUrl });
     const system = { system: true };
     const tenantActor = async () => {
       const org = await identity.getOrganizationBySlug(flags.org);
@@ -137,6 +155,45 @@ async function main() {
       result = await approvals.cancelApproval(await tenantActor(), flags.approval_id);
     } else if (command === 'execution' && subcommand === 'list') {
       result = { executions: await approvals.listExecutions(await tenantActor()) };
+    } else if (command === 'oauth-client' && subcommand === 'create') {
+      result = await oauthStore.createClient(await tenantActor(), {
+        clientId: flags.client_id, name: flags.name,
+        redirectUris: list(flags.redirect_uris), scopes: list(flags.scopes),
+        tokenEndpointAuthMethod: flags.auth_method || 'none' });
+      if (result.client_secret) console.error('Store the client secret now: it is shown once.');
+    } else if (command === 'oauth-client' && subcommand === 'list') {
+      result = { clients: await oauthStore.listClients(await tenantActor()) };
+    } else if (command === 'oauth-client' && subcommand === 'delete') {
+      result = await oauthStore.deleteClient(await tenantActor(), flags.client_id);
+    } else if (command === 'oauth' && subcommand === 'rotate-signing-key') {
+      const embedded = new EmbeddedAuthorizationServer(
+        config.oauth?.embedded || {}, oauthStore, identity, { resource: config.oauth?.resource });
+      result = await embedded.rotateSigningKey(system);
+    } else if (command === 'external-identity' && subcommand === 'map') {
+      result = await oauthStore.mapExternalIdentity(await tenantActor(), {
+        issuer: flags.issuer, subject: flags.subject, userId: flags.user_id,
+        scopes: list(flags.scopes) });
+    } else if (command === 'external-identity' && subcommand === 'list') {
+      result = { external_identities: await oauthStore.listExternalIdentities(await tenantActor()) };
+    } else if (command === 'external-identity' && subcommand === 'delete') {
+      result = await oauthStore.deleteExternalIdentity(await tenantActor(),
+        { issuer: flags.issuer, subject: flags.subject });
+    } else if (command === 'external-token' && subcommand === 'revoke') {
+      result = await oauthStore.revokeExternalToken(await tenantActor(),
+        { issuer: flags.issuer, jti: flags.jti, reason: flags.reason });
+    } else if (command === 'credential' && subcommand === 'create-service') {
+      const secret = flags.client_secret_env ? process.env[flags.client_secret_env] : undefined;
+      if (flags.client_secret_env && !secret) throw new Error(`Environment variable ${flags.client_secret_env} is not set.`);
+      result = await vault.createCredential(await tenantActor(), {
+        serverId: flags.server, ownerType: 'service', name: flags.name,
+        metadata: { issuer: flags.issuer, client_id: flags.client_id,
+          grant_type: flags.grant_type, scopes: list(flags.scopes),
+          approved_endpoint_origins: list(flags.approved_endpoint_origins) },
+        secret: { client_secret: secret } });
+    } else if (command === 'credential' && subcommand === 'list') {
+      result = { credentials: await vault.listCredentials(await tenantActor()) };
+    } else if (command === 'credential' && subcommand === 'revoke') {
+      result = await vault.revokeCredential(await tenantActor(), flags.credential_id);
     } else if (command === 'import-legacy') {
       const raw = JSON.parse(fs.readFileSync(flags.file, 'utf8'));
       result = await identity.importLegacyUsers(system, { slug: flags.slug, name: flags.name, users: raw.users,

@@ -4,7 +4,7 @@ const { IdentityError } = require('./service');
 // Minimum versioned control plane. The gateway authenticates the API token
 // first; every handler here is tenant-scoped through the principal, so IDs
 // from another organization resolve to 404, never to data.
-async function handleAdminApi(identity, approvals, principal, method, pathname, body = {}, query = new URLSearchParams()) {
+async function handleAdminApi(identity, approvals, principal, method, pathname, body = {}, query = new URLSearchParams(), oauth = null) {
   if (!identity) throw new IdentityError('NOT_FOUND', 'Admin API is available in product mode only.', 404);
   const actor = principal;
   const segments = pathname.split('/').filter(Boolean); // api, v1, ...
@@ -120,6 +120,55 @@ async function handleAdminApi(identity, approvals, principal, method, pathname, 
     if (method === 'GET' && !id) {
       return { status: 200, body: { executions: await approvals.listExecutions(actor,
         { limit: query.get('limit') || undefined }) } };
+    }
+  }
+  if (resource === 'oauth-clients') {
+    if (!oauth?.store) throw new IdentityError('NOT_FOUND', 'OAuth administration is available in product mode only.', 404);
+    if (method === 'GET' && !id) return { status: 200, body: { clients: await oauth.store.listClients(actor) } };
+    if (method === 'POST' && !id) {
+      return { status: 201, body: await oauth.store.createClient(actor, {
+        clientId: body.client_id, name: body.client_name || body.name,
+        redirectUris: body.redirect_uris, scopes: body.scopes,
+        tokenEndpointAuthMethod: body.token_endpoint_auth_method,
+        grantTypes: body.grant_types }) };
+    }
+    if (method === 'DELETE' && id) return { status: 200, body: await oauth.store.deleteClient(actor, id) };
+  }
+  if (resource === 'oauth' && id === 'revoked-tokens' && method === 'POST') {
+    if (!oauth?.store) throw new IdentityError('NOT_FOUND', 'OAuth administration is available in product mode only.', 404);
+    return { status: 200, body: await oauth.store.revokeExternalToken(actor, {
+      issuer: body.issuer, jti: body.jti, token: body.token, reason: body.reason }) };
+  }
+  if (resource === 'external-identities') {
+    if (!oauth?.store) throw new IdentityError('NOT_FOUND', 'OAuth administration is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      return { status: 200, body: { external_identities: await oauth.store.listExternalIdentities(actor) } };
+    }
+    if (method === 'POST' && !id) {
+      return { status: 201, body: await oauth.store.mapExternalIdentity(actor, {
+        issuer: body.issuer, subject: body.subject, userId: body.user_id,
+        scopes: body.scopes, serverRestrictions: body.server_restrictions }) };
+    }
+    if (method === 'DELETE' && !id) {
+      return { status: 200, body: await oauth.store.deleteExternalIdentity(actor, {
+        issuer: body.issuer || query.get('issuer'), subject: body.subject || query.get('subject') }) };
+    }
+  }
+  if (resource === 'upstream-credentials') {
+    if (!oauth?.vault) throw new IdentityError('NOT_FOUND', 'Credential vault is available in product mode only.', 404);
+    if (method === 'GET' && !id) {
+      return { status: 200, body: { credentials: await oauth.vault.listCredentials(actor) } };
+    }
+    if (method === 'POST' && !id) {
+      return { status: 201, body: await oauth.vault.createCredential(actor, {
+        serverId: body.server_id, ownerType: body.owner_type, ownerUserId: body.owner_user_id,
+        name: body.name, kind: body.kind, metadata: body.metadata || {}, secret: body.secret || {} }) };
+    }
+    if (method === 'POST' && id && action === 'revoke') {
+      return { status: 200, body: await oauth.vault.revokeCredential(actor, id) };
+    }
+    if (method === 'DELETE' && id) {
+      return { status: 200, body: await oauth.vault.revokeCredential(actor, id) };
     }
   }
   throw new IdentityError('NOT_FOUND', 'Unknown admin API route.', 404);

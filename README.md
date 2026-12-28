@@ -9,7 +9,7 @@ MCP Bridge is a secure, self-hosted **multi-server MCP gateway**. Standard MCP c
 - Multiple configured remote servers with per-server timeout/concurrency, connection state, reconnect/catalog refresh, and a bounded TTL catalog cache.
 - Per-user Bearer principals with isolated sessions, dynamic servers, catalogs, policies and audit identity. The legacy single-token mode and legacy `connect_mcp`/`discover_mcp_tools`/`call_mcp_tool`/`mcp_status`/`disconnect_mcp` methods remain for migration; dynamic legacy connects are disabled in configured product mode unless policy allows them.
 - Policies: server/tool allowlists and denylists (globs, `server:tool` supported) and read-only mode. In product mode, operator tool classification (`read`/`write`/`destructive`/`unknown`, bound to the catalog digest) plus grant write policy decide execution: write/destructive/unknown tools require a human approval bound to tenant/user/session/server/tool/arguments digest/catalog digest/policy version/expiry/nonce, consumed atomically once, with two distinct approvers for destructive tools by default. `confirm_write` is a deprecated no-op and upstream `readOnlyHint` is only a hint. In legacy mode writes are restricted by default (annotated reads keep working; only explicit `writePolicy: "allow"` is permissive). See [`docs/APPROVALS.md`](docs/APPROVALS.md).
-- OAuth for upstream servers: authorization-code + PKCE (S256), protected-resource/authorization-server metadata discovery, refresh-token grant, client-credentials grant, static Bearer/API-key headers. Tokens are held in memory only and never returned or audited; restart loses OAuth tokens and sessions.
+- OAuth both directions in product mode (Stage 4, see [`docs/OAUTH.md`](docs/OAUTH.md)): gateway-facing OAuth/OIDC via an external IdP (resource-server mode, `jose`) and/or an embedded authorization server (`oidc-provider`: authorization code + PKCE S256, exact redirects, refresh rotation with reuse detection, revocation/introspection, protected-resource metadata, Postgres persistence), plus a per-tenant/user upstream credential vault (`openid-client` over the SSRF-pinned egress, encrypted tokens/flows, refresh locking). Legacy mode keeps in-memory shared-config upstream OAuth.
 - Structured audit events (principal, server, tool, outcome, duration, response size, error type) to a callback, stdout, or append-only file. Arguments, headers and secrets are not logged.
 - Optional explicit egress proxy: set `MCP_BRIDGE_HTTPS_PROXY` to an operator-trusted HTTP(S) CONNECT proxy for corporate/fake-IP DNS environments. The proxy resolves public hostnames; literal/local/intranet targets remain blocked and TLS SNI/certificate identity still use the original MCP hostname. The proxy must enforce its own egress policy, especially if dynamic servers are enabled.
 - Transient upstream closes are retried up to three attempts for idempotent initialize/list/read/get requests only; `tools/call` and OAuth writes are never automatically retried.
@@ -17,7 +17,7 @@ MCP Bridge is a secure, self-hosted **multi-server MCP gateway**. Standard MCP c
 
 ## Quick start
 
-Requires Node.js 20+.
+Requires Node.js ^20.19.0 || ^22.12.0 || >=23 (ESM OAuth libraries via require(esm)).
 
 ```bash
 npm run setup
@@ -45,19 +45,26 @@ Cursor (`~/.cursor/mcp.json`):
 {"mcpServers":{"mcp-bridge":{"url":"https://gateway.example.com/mcp","headers":{"Authorization":"Bearer YOUR_USER_TOKEN"}}}}
 ```
 
-ChatGPT: add a custom MCP server/plugin with URL `https://gateway.example.com/mcp` where your workspace/plan allows it. If ChatGPT requires OAuth for the gateway itself, put an OAuth-capable identity layer in front; upstream OAuth support in this project is for gateway-to-server authorization, not a full authorization server for clients. These client flows are protocol-shaped and locally tested with a standard MCP client sequence, but were not live-tested against ChatGPT, Claude Code or Cursor in this release.
+ChatGPT: add a custom MCP server/plugin with URL `https://gateway.example.com/mcp` where your workspace/plan allows it. In product mode with `MCP_BRIDGE_OAUTH_MODE=embedded` (or an external IdP), the gateway serves protected-resource metadata and the OAuth authorization flow ChatGPT-shaped clients expect. This was verified locally end-to-end, not live-tested against ChatGPT, Claude Code or Cursor.
 
 Typical agent flow: `list_servers` → `search_tools` → `describe_tool` → `call_tool`.
 
-## OAuth flow
+## OAuth
 
-For a configured server with `oauth.authorizationEndpoint` (or discoverable `issuer`), `clientId` and `redirectUri`:
+Gateway-facing (product mode): set `MCP_BRIDGE_PUBLIC_URL` and
+`MCP_BRIDGE_OAUTH_MODE=embedded|external|both`. Embedded mode serves
+discovery, `/auth`, `/token`, `/jwks`, introspection/revocation and a
+login/consent interaction; external mode validates IdP JWTs against a
+pinned issuer/audience/JWKS and admin-managed tenant mappings. See
+[`docs/OAUTH.md`](docs/OAUTH.md).
 
-1. Authenticated `POST /oauth/start` with `{"server_id":"..."}` returns an authorization URL. State and PKCE verifier stay server-side for 10 minutes.
-2. After consent, authenticated `POST /oauth/callback` with `{"server_id":"...","code":"...","state":"..."}` exchanges the code. Your redirect URI must deliver the code/state to your own handler that calls this endpoint with the user's gateway token; there is no browser callback page bundled.
-3. Refresh and client-credentials grants run automatically when configured.
-
-Dynamic client registration, persistent encrypted token storage, and a gateway-facing OAuth authorization server are not implemented.
+Upstream (gateway → MCP server): in product mode each user authorizes
+their own upstream account (`GET /oauth/upstream/start?server_id=...`
+browser flow, or authenticated `POST /oauth/start` + `POST /oauth/callback`);
+tokens persist envelope-encrypted in the credential vault. Shared config
+credentials are used only when declared an organization service account
+(`oauth.credentialMode: "service"`). Legacy mode keeps the in-memory
+shared-config flow with the same endpoints.
 
 ## Configuration
 
@@ -65,14 +72,14 @@ Environment: `MCP_BRIDGE_CONFIG` or `MCP_BRIDGE_CONFIG_JSON`, `MCP_BRIDGE_USERS_
 
 Config shape: `{policy, users:[{id,token,policy}], servers:[{id,name,description,endpoint,headersEnv,oauth,timeoutMs,maxConcurrent,policy}]}`.
 
-## Product mode: foundation + identity + approvals
+## Product mode: foundation + identity + approvals + OAuth
 
-Product mode adds a durable PostgreSQL foundation (tenant-scoped envelope-encrypted secrets, append-only hash-chained audit, migrations, structured redacted logging, `/health/live` + `/health/ready`) and durable identity: organizations, memberships with owner/admin/member/readonly roles, hashed API tokens with scopes/server restrictions/expiry/rotation/revocation, revocable gateway sessions, per-server grants, a versioned admin API (`/api/v1`) and an operator CLI (`scripts/admin.js`) with one-time bootstrap and a legacy JSON-user importer that forces token rotation. In product mode only database API tokens authenticate; static JSON/env gateway tokens are rejected, MCP sessions are durable and mandatory, and configured servers are deny-by-default until granted. Legacy JSON/env mode remains the default compatibility path when `DATABASE_URL` is absent. Stage 3 adds operator tool classification, a real approval workflow (built-in web UI at `/approvals`, admin API, operator CLI), atomic one-time approval consumption, execution records with `execution_unknown` on ambiguous upstream outcomes, and legacy write restrictions. Gateway OAuth/OIDC, quotas and scaling are later stages; this is not a production-ready multi-tenant claim. See [`docs/FOUNDATION.md`](docs/FOUNDATION.md), [`docs/IDENTITY.md`](docs/IDENTITY.md) and [`docs/APPROVALS.md`](docs/APPROVALS.md).
+Product mode adds a durable PostgreSQL foundation (tenant-scoped envelope-encrypted secrets, append-only hash-chained audit, migrations, structured redacted logging, `/health/live` + `/health/ready`) and durable identity: organizations, memberships with owner/admin/member/readonly roles, hashed API tokens with scopes/server restrictions/expiry/rotation/revocation, revocable gateway sessions, per-server grants, a versioned admin API (`/api/v1`) and an operator CLI (`scripts/admin.js`) with one-time bootstrap and a legacy JSON-user importer that forces token rotation. In product mode only database API tokens (and gateway OAuth tokens when enabled) authenticate; static JSON/env gateway tokens are rejected, MCP sessions are durable and mandatory, and configured servers are deny-by-default until granted. Legacy JSON/env mode remains the default compatibility path when `DATABASE_URL` is absent. Stage 3 adds operator tool classification, a real approval workflow (built-in web UI at `/approvals`, admin API, operator CLI), atomic one-time approval consumption, execution records with `execution_unknown` on ambiguous upstream outcomes, and legacy write restrictions. Stage 4 adds gateway OAuth/OIDC (external resource-server and/or embedded authorization server) and per-tenant/user upstream credential isolation. Quotas and scaling are later stages; this is not a production-ready multi-tenant claim. See [`docs/FOUNDATION.md`](docs/FOUNDATION.md), [`docs/IDENTITY.md`](docs/IDENTITY.md), [`docs/APPROVALS.md`](docs/APPROVALS.md) and [`docs/OAUTH.md`](docs/OAUTH.md).
 
 ## Limits
 
 - Remote Streamable HTTP MCP servers only; no stdio subprocess servers.
-- In legacy mode sessions/catalogs/dynamic servers/upstream OAuth tokens are in memory. In product mode identity, API tokens, gateway sessions, grants, encrypted secrets and audit persist in PostgreSQL, but catalogs, dynamic servers, upstream OAuth tokens and configured server definitions are still process/config state; replicas need sticky routing or later externalized state.
+- In legacy mode sessions/catalogs/dynamic servers/upstream OAuth tokens are in memory. In product mode identity, API tokens, gateway sessions, grants, approvals, OAuth provider state, upstream credentials/flows, encrypted secrets and audit persist in PostgreSQL, but catalogs, dynamic servers and configured server definitions are still process/config state; replicas need sticky routing or later externalized state.
 - An authenticated user allowed dynamic servers can reach public HTTPS services on non-standard ports; keep dynamic servers off and use allowlists/egress rules for strict deployments.
 - `dns.lookup` cannot be cancelled; on abort/deadline its result is abandoned and never connected to.
 - Local tests cover mock/integration MCP and OAuth servers, TLS/SSE, CONNECT proxying, catalog concurrency and retry policy. Live compatibility was also checked with the official TypeScript MCP SDK against Microsoft Learn, Context7 and DeepWiki through an explicit egress proxy; ChatGPT, Claude Code and Cursor themselves were not live-tested.

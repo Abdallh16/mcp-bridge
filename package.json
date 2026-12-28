@@ -1,7 +1,7 @@
 {
   "description": "Secure self-hosted multi-server MCP gateway with lazy tool discovery, per-user policies and OAuth",
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || ^22.12.0 || >=23.0.0"
   },
   "license": "MIT",
   "main": "index.js",
@@ -11,12 +11,15 @@
     "setup": "node scripts/setup.js",
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js; do node --check \"$f\" || exit 1; done && node --test",
+    "check": "node --check index.js && node --check src/server.js && node --check scripts/setup.js && node --check scripts/migrate.js && node --check scripts/admin.js && for f in src/foundation/*.js src/identity/*.js src/approvals/*.js src/oauth/*.js; do node --check \"$f\" || exit 1; done && node --test",
     "migrate": "node scripts/migrate.js",
     "admin": "node scripts/admin.js"
   },
-  "version": "2.3.0-approvals.1",
+  "version": "2.4.0-oauth.1",
   "dependencies": {
+    "jose": "6.3.1",
+    "oidc-provider": "9.16.4",
+    "openid-client": "6.9.1",
     "pg": "8.23.1"
   },
   "devDependencies": {

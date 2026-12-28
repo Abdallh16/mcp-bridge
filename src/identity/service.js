@@ -503,6 +503,34 @@ class IdentityService {
     };
   }
 
+  // Build a principal for an already-authenticated tenant user (gateway
+  // OAuth / external OIDC). Membership, user and organization status are
+  // re-checked on every call so disabling any of them revokes access
+  // immediately, and scopes are capped by role exactly like API tokens.
+  async principalForUser(tenantId, userId, { scopes = [], tokenId = null, tokenPrefix = null,
+    serverRestrictions = null, authMethod = 'oauth' } = {}) {
+    const row = await this.membershipRow(this.database, tenantId, userId);
+    if (!row || row.status !== 'active' || row.user_status !== 'active' ||
+        row.organization_status !== 'active') {
+      fail('UNAUTHORIZED', 'A valid Bearer <redacted> is required.', 401);
+    }
+    const capped = [...new Set(scopes)].filter((scope) => SCOPES.includes(scope) &&
+      roleAllowsScopes(row.role, [scope]));
+    const grants = (await this.database.query(
+      `SELECT * FROM server_grants WHERE tenant_id=$1 AND status='active'
+       AND ((subject_type='user' AND subject_id=$2) OR (subject_type='role' AND subject_id=$3))`,
+      [tenantId, userId, row.role])).rows.map(publicGrant);
+    return {
+      id: `${tenantId}:${userId}`, authenticated: true, authMethod,
+      tenantId, organizationSlug: row.organization_slug, userId,
+      email: row.email, displayName: row.display_name, role: row.role, scopes: capped,
+      tokenId, tokenPrefix, serverRestrictions, mustRotate: false, grants,
+      policy: { readOnly: row.role === 'readonly', writePolicy: row.role === 'readonly' ? 'deny' : 'require_approval',
+        allowServers: undefined, denyServers: [], allowTools: undefined, denyTools: [],
+        allowDynamicServers: ['owner', 'admin'].includes(row.role) && capped.includes('admin:servers'),
+        writePolicyExplicit: true },
+    };
+  }
   async createGatewaySession(principal, { protocolVersion, ttlMs = 30 * 60000 } = {}) {
     const now = this.now();
     const idleTtl = Math.max(60000, Math.min(Number(ttlMs) || 30 * 60000, 24 * 3600000));
@@ -511,9 +539,11 @@ class IdentityService {
     const plaintext = crypto.randomBytes(32).toString('base64url');
     const id = crypto.randomUUID();
     const { rows } = await this.database.query(
-      `INSERT INTO gateway_sessions (id,tenant_id,user_id,api_token_id,session_hash,protocol_version,created_at,last_seen_at,idle_expires_at,absolute_expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9) RETURNING *`,
-      [id, principal.tenantId, principal.userId, principal.tokenId, sha256Hex(plaintext), protocolVersion || null, now, idle, absolute]);
+      `INSERT INTO gateway_sessions (id,tenant_id,user_id,api_token_id,session_hash,auth_method,protocol_version,created_at,last_seen_at,idle_expires_at,absolute_expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10) RETURNING *`,
+      [id, principal.tenantId, principal.userId, principal.tokenId, sha256Hex(plaintext),
+        ['oauth','external_oidc'].includes(principal.authMethod) ? principal.authMethod : 'api_token',
+        protocolVersion || null, now, idle, absolute]);
     return { session_id: plaintext, session: publicSession(rows[0]) };
   }
   async validateGatewaySession(principal, plaintext, { ttlMs = 30 * 60000 } = {}) {
@@ -664,4 +694,4 @@ class IdentityService {
   }
 }
 
-module.exports = { IdentityService, IdentityError, ROLES, SCOPES, publicToken, publicGrant };
+module.exports = { IdentityService, IdentityError, ROLES, SCOPES, publicToken, publicGrant, roleAllowsScopes };
