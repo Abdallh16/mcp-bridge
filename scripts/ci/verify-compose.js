@@ -57,6 +57,21 @@ async function step(name, fn) {
     throw error;
   }
 }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitForReady(label) {
+  // Compose --wait proves container health; the host port mapping can lag
+  // a moment after restart, so poll readiness instead of one fetch.
+  let lastError;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      const ready = await fetchJson('/health/ready', { headers: { connection: 'close' } });
+      if (ready.status === 200) return ready;
+      lastError = new Error(`${label} /health/ready ${ready.status}`);
+    } catch (error) { lastError = error; }
+    await sleep(1000);
+  }
+  throw lastError || new Error(`${label} readiness timed out`);
+}
 async function fetchJson(route, options = {}) {
   const response = await fetch(`http://127.0.0.1:${hostPort}${route}`, options);
   const text = await response.text();
@@ -138,8 +153,7 @@ async function main() {
     await step('restart persistence across compose down/up (volumes kept)', async () => {
       compose(['down']);
       compose(['up', '-d', '--wait', '--wait-timeout', '180']);
-      const ready = await fetchJson('/health/ready');
-      assert(ready.status === 200, `/health/ready after restart ${ready.status}`);
+      await waitForReady('after restart');
       const orgs = compose(['run', '--rm', 'gateway', 'node', 'scripts/cli.js', 'org', 'list']).stdout;
       assert(orgs.includes('acme'), 'bootstrapped organization missing after restart');
       return 'organization survived restart';
@@ -149,8 +163,7 @@ async function main() {
       scaled(['up', '-d', '--wait', '--wait-timeout', '240']);
       const ping = scaled(['exec', '-T', 'redis', 'redis-cli', 'ping']).stdout.trim();
       assert(ping === 'PONG', `redis ping ${ping}`);
-      const ready = await fetchJson('/health/ready');
-      assert(ready.status === 200, `/health/ready scaled ${ready.status}: ${JSON.stringify(ready.body)}`);
+      const ready = await waitForReady('scaled');
       return `redis PONG; ready ${JSON.stringify(ready.body).slice(0, 160)}`;
     });
   } finally {
